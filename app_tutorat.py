@@ -7,6 +7,9 @@ import os
 import io
 import re
 import unicodedata
+import hashlib
+import secrets
+import hmac
 
 # --- CONFIGURATION DE LA PAGE ---
 st.set_page_config(
@@ -84,6 +87,25 @@ def init_db():
                     statut TEXT DEFAULT 'En attente de traitement',
                     date_demande TEXT
                 )''')
+    # 6. Authentification individuelle des enseignants tuteurs
+    c.execute('''CREATE TABLE IF NOT EXISTS authentification_enseignants (
+                    id_enseignant INTEGER PRIMARY KEY,
+                    mot_de_passe_hash TEXT NOT NULL,
+                    date_creation TEXT NOT NULL,
+                    date_modification TEXT NOT NULL,
+                    FOREIGN KEY (id_enseignant) REFERENCES enseignants(id)
+                )''')
+
+    # 7. Demandes de réinitialisation de mot de passe
+    c.execute('''CREATE TABLE IF NOT EXISTS demandes_reinitialisation_enseignants (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id_enseignant INTEGER NOT NULL,
+                    statut TEXT DEFAULT 'En attente',
+                    date_demande TEXT NOT NULL,
+                    date_traitement TEXT,
+                    FOREIGN KEY (id_enseignant) REFERENCES enseignants(id)
+                )''')
+
     conn.commit()
     conn.close()
 
@@ -91,6 +113,83 @@ init_db()
 
 def get_connection():
     return sqlite3.connect(DB_PATH)
+
+
+def _hachage_mot_de_passe(mot_de_passe, sel=None):
+    """Hachage PBKDF2 : le mot de passe n'est jamais enregistré en clair."""
+    if sel is None:
+        sel = secrets.token_hex(16)
+    derive = hashlib.pbkdf2_hmac(
+        "sha256",
+        mot_de_passe.encode("utf-8"),
+        bytes.fromhex(sel),
+        310000
+    )
+    return f"{sel}${derive.hex()}"
+
+
+def _verifier_mot_de_passe(mot_de_passe, valeur_stockee):
+    try:
+        sel, empreinte = valeur_stockee.split("$", 1)
+        return hmac.compare_digest(_hachage_mot_de_passe(mot_de_passe, sel), valeur_stockee)
+    except Exception:
+        return False
+
+
+def _verifier_mot_de_passe_enseignant(mot_de_passe, valeur_stockee):
+    return _verifier_mot_de_passe(mot_de_passe, valeur_stockee)
+
+
+def _mot_de_passe_enseignant_existe(id_enseignant):
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT mot_de_passe_hash FROM authentification_enseignants WHERE id_enseignant = ?",
+            (id_enseignant,)
+        ).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
+def _enregistrer_mot_de_passe_enseignant(id_enseignant, mot_de_passe):
+    maintenant = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection()
+    try:
+        conn.execute(
+            """INSERT INTO authentification_enseignants
+               (id_enseignant, mot_de_passe_hash, date_creation, date_modification)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(id_enseignant) DO UPDATE SET
+               mot_de_passe_hash=excluded.mot_de_passe_hash,
+               date_modification=excluded.date_modification""",
+            (id_enseignant, _hachage_mot_de_passe(mot_de_passe), maintenant, maintenant)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _demander_reinitialisation_enseignant(id_enseignant):
+    conn = get_connection()
+    try:
+        deja = conn.execute(
+            """SELECT id FROM demandes_reinitialisation_enseignants
+               WHERE id_enseignant = ? AND statut = 'En attente'""",
+            (id_enseignant,)
+        ).fetchone()
+        if deja:
+            return False
+        conn.execute(
+            """INSERT INTO demandes_reinitialisation_enseignants
+               (id_enseignant, statut, date_demande)
+               VALUES (?, 'En attente', ?)""",
+            (id_enseignant, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
 
 def normaliser_departement(val):
     v = unicodedata.normalize("NFKD", str(val)).encode("ascii", "ignore").decode("ascii").strip().upper()
@@ -635,23 +734,85 @@ elif menu == "👨‍🎓 Espace Étudiant":
 # ==========================================
 elif menu == "👨‍🏫 Espace Enseignant":
     st.title("👨‍🏫 Espace Enseignant - Gestion des Tâches & Requêtes")
-    
+    st.caption("🔒 Chaque enseignant tuteur accède à ses propres requêtes avec un mot de passe personnel.")
+
     conn = get_connection()
     filtre_dept_prof = st.selectbox("Filtrer par Département", ["Tous"] + DEPARTEMENTS)
-    
     if filtre_dept_prof == "Tous":
-        ens_df = pd.read_sql("SELECT id, nom_prenom, departement FROM enseignants WHERE est_tuteur = 1 ORDER BY nom_prenom", conn)
+        ens_df = pd.read_sql(
+            "SELECT id, nom_prenom, departement FROM enseignants WHERE est_tuteur = 1 ORDER BY nom_prenom",
+            conn
+        )
     else:
-        ens_df = pd.read_sql("SELECT id, nom_prenom, departement FROM enseignants WHERE est_tuteur = 1 AND departement = ? ORDER BY nom_prenom", conn, params=(filtre_dept_prof,))
+        ens_df = pd.read_sql(
+            "SELECT id, nom_prenom, departement FROM enseignants WHERE est_tuteur = 1 AND departement = ? ORDER BY nom_prenom",
+            conn,
+            params=(filtre_dept_prof,)
+        )
     conn.close()
-    
+
     if ens_df.empty:
         st.info("⚠️ Aucun Enseignant Tuteur actif trouvé.")
     else:
-        choix_prof = st.selectbox("Sélectionnez votre nom (Enseignant Tuteur)", ens_df['id'].astype(str) + " - " + ens_df['nom_prenom'] + " (" + ens_df['departement'] + ")")
+        choix_prof = st.selectbox(
+            "Sélectionnez votre nom (Enseignant Tuteur)",
+            ens_df['id'].astype(str) + " - " + ens_df['nom_prenom'] + " (" + ens_df['departement'] + ")"
+        )
         id_prof = int(choix_prof.split(" - ")[0])
         nom_prof_selectionne = choix_prof.split(" - ")[1].split(" (")[0]
-        
+        hash_existant = _mot_de_passe_enseignant_existe(id_prof)
+        cle_session = f"enseignant_auth_{id_prof}"
+
+        if not st.session_state.get(cle_session, False):
+            st.markdown("---")
+            if hash_existant is None:
+                st.subheader("🔐 Première connexion — créer votre mot de passe")
+                st.info("Choisissez un mot de passe personnel. Il vous sera demandé à chaque accès à votre espace enseignant.")
+                with st.form(f"form_creation_mdp_enseignant_{id_prof}"):
+                    nouveau_mdp = st.text_input("Créer un mot de passe (6 caractères minimum)", type="password")
+                    confirmer_mdp = st.text_input("Confirmer le mot de passe", type="password")
+                    valider_creation = st.form_submit_button("Enregistrer mon mot de passe")
+                if valider_creation:
+                    if len(nouveau_mdp) < 6:
+                        st.error("Le mot de passe doit contenir au moins 6 caractères.")
+                    elif nouveau_mdp != confirmer_mdp:
+                        st.error("Les deux mots de passe ne correspondent pas.")
+                    else:
+                        _enregistrer_mot_de_passe_enseignant(id_prof, nouveau_mdp)
+                        st.session_state[cle_session] = True
+                        st.success("Mot de passe créé. Votre espace enseignant est maintenant accessible.")
+                        st.rerun()
+            else:
+                st.subheader("🔐 Accès sécurisé à votre espace")
+                with st.form(f"form_connexion_enseignant_{id_prof}"):
+                    mdp_saisi = st.text_input("Votre mot de passe", type="password")
+                    valider_connexion = st.form_submit_button("Se connecter")
+                if valider_connexion:
+                    if _verifier_mot_de_passe_enseignant(mdp_saisi, hash_existant):
+                        st.session_state[cle_session] = True
+                        st.rerun()
+                    else:
+                        st.error("Mot de passe incorrect.")
+
+                with st.expander("🔑 Mot de passe oublié ?"):
+                    st.warning(
+                        "Envoyez une demande de réinitialisation. L'administration vérifiera votre identité "
+                        "et autorisera la création d'un nouveau mot de passe."
+                    )
+                    if st.button("Demander la réinitialisation", key=f"btn_reset_enseignant_{id_prof}"):
+                        if _demander_reinitialisation_enseignant(id_prof):
+                            st.success("Demande envoyée à l'administration. Vous pourrez créer un nouveau mot de passe après validation.")
+                        else:
+                            st.info("Une demande de réinitialisation est déjà en attente pour ce compte.")
+            st.stop()
+        else:
+            st.success(f"✅ Connecté : **{nom_prof_selectionne}**")
+            col_deconnexion, _ = st.columns([1, 5])
+            with col_deconnexion:
+                if st.button("🔒 Se déconnecter", key=f"logout_enseignant_{id_prof}"):
+                    st.session_state[cle_session] = False
+                    st.rerun()
+
         conn = get_connection()
         query = """
             SELECT r.id AS ID, 
@@ -793,13 +954,14 @@ elif menu == "⚙️ Administration":
     else:
         st.success("✅ Accès administrateur autorisé.")
         
-        tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-            "📥 Import Étudiants", 
-            "📅 Importer EDT & Enseignants", 
-            "👥 Activer les Tuteurs", 
+        tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+            "📥 Import Étudiants",
+            "📅 Importer EDT & Enseignants",
+            "👥 Activer les Tuteurs",
             "📊 Historique & Stats",
             "📋 Supervision Globale",
-            "💾 Sauvegarde & Restauration"
+            "💾 Sauvegarde & Restauration",
+            "🔐 Réinitialisation des mots de passe"
         ])
         
         with tab1:
@@ -1046,3 +1208,73 @@ elif menu == "⚙️ Administration":
             if st.button("🔄 Recharger tous les fichiers du dépôt", key="btn_recharger_depot"):
                 for msg in amorcer_depuis_fichiers(forcer=True):
                     (st.error if msg.startswith("❌") else st.success)(msg)
+
+
+        with tab7:
+            st.subheader("🔐 Demandes de réinitialisation des mots de passe enseignants")
+            st.info(
+                "Lorsqu'un enseignant oublie son mot de passe, il envoie une demande depuis son espace. "
+                "Après vérification de son identité, l'administrateur autorise la réinitialisation. "
+                "L'enseignant pourra alors créer un nouveau mot de passe lors de sa prochaine connexion."
+            )
+            conn = get_connection()
+            demandes_reset = pd.read_sql(
+                """
+                SELECT d.id AS ID,
+                       e.nom_prenom AS Enseignant,
+                       e.departement AS Département,
+                       d.date_demande AS [Date de la demande],
+                       d.statut AS Statut
+                FROM demandes_reinitialisation_enseignants d
+                JOIN enseignants e ON e.id = d.id_enseignant
+                WHERE d.statut = 'En attente'
+                ORDER BY d.id DESC
+                """,
+                conn
+            )
+            conn.close()
+
+            if demandes_reset.empty:
+                st.success("Aucune demande de réinitialisation en attente.")
+            else:
+                st.dataframe(demandes_reset, use_container_width=True, hide_index=True)
+                for _, demande_reset in demandes_reset.iterrows():
+                    id_demande_reset = int(demande_reset["ID"])
+                    with st.container(border=True):
+                        st.markdown(
+                            f"**{demande_reset['Enseignant']}** — "
+                            f"{demande_reset['Département']}  "
+                            f"\nDemande du : {demande_reset['Date de la demande']}"
+                        )
+                        st.warning(
+                            "Vérifiez l'identité de l'enseignant avant d'autoriser cette opération. "
+                            "Son ancien mot de passe sera invalidé."
+                        )
+                        if st.button(
+                            "✅ Autoriser la réinitialisation",
+                            key=f"admin_approuver_reset_{id_demande_reset}"
+                        ):
+                            conn = get_connection()
+                            c = conn.cursor()
+                            id_enseignant_reset = c.execute(
+                                "SELECT id_enseignant FROM demandes_reinitialisation_enseignants WHERE id = ? AND statut = 'En attente'",
+                                (id_demande_reset,)
+                            ).fetchone()
+                            if id_enseignant_reset:
+                                c.execute(
+                                    "DELETE FROM authentification_enseignants WHERE id_enseignant = ?",
+                                    (id_enseignant_reset[0],)
+                                )
+                                c.execute(
+                                    "UPDATE demandes_reinitialisation_enseignants SET statut = 'Approuvée', date_traitement = ? WHERE id = ?",
+                                    (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), id_demande_reset)
+                                )
+                                conn.commit()
+                                conn.close()
+                                st.success(
+                                    "Réinitialisation autorisée. L'enseignant pourra définir un nouveau mot de passe."
+                                )
+                                st.rerun()
+                            else:
+                                conn.close()
+                                st.warning("Cette demande a déjà été traitée.")
