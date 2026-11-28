@@ -2,8 +2,11 @@ import streamlit as st
 import sqlite3
 import pandas as pd
 from datetime import datetime
+from pathlib import Path
 import os
 import io
+import re
+import unicodedata
 
 # --- CONFIGURATION DE LA PAGE ---
 st.set_page_config(
@@ -13,12 +16,16 @@ st.set_page_config(
 )
 
 DEPARTEMENTS = ["ELT", "AUTO", "ELN", "TLC"]
-DOSSIER_DOCS = "documents_tutorat"
+# Chemins absolus : la base et les documents sont toujours créés à côté de app_tutorat.py,
+# quel que soit le dossier de lancement (localhost ou hébergement en ligne).
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = str(BASE_DIR / "tutorat_fge_v5.db")
+DOSSIER_DOCS = str(BASE_DIR / "documents_tutorat")
 os.makedirs(DOSSIER_DOCS, exist_ok=True)
 
 # --- INITIALISATION DE LA BASE DE DONNÉES LOCALE (SQLite) ---
 def init_db():
-    conn = sqlite3.connect("tutorat_fge_v5.db")
+    conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     
     # 1. Table des Étudiants (Tutorés)
@@ -83,19 +90,312 @@ def init_db():
 init_db()
 
 def get_connection():
-    return sqlite3.connect("tutorat_fge_v5.db")
+    return sqlite3.connect(DB_PATH)
 
 def normaliser_departement(val):
-    v = str(val).strip().upper()
-    if "ELECTRO" in v or v == "ELT":
+    v = unicodedata.normalize("NFKD", str(val)).encode("ascii", "ignore").decode("ascii").strip().upper()
+    if v in DEPARTEMENTS:
+        return v
+    # ÉLECTRONIQUE doit être testé AVANT ÉLECTROTECHNIQUE : les deux commencent par « ELECTRO ».
+    if "ELECTRON" in v or v == "ELN":
+        return "ELN"
+    elif "ELECTRO" in v or v == "ELT":
         return "ELT"
     elif "AUTO" in v:
         return "AUTO"
-    elif "ELECTRON" in v or v == "ELN":
-        return "ELN"
-    elif "TELECOM" in v or v == "TLC" or "TÉLÉCOM" in v:
+    elif "TELECOM" in v or v == "TLC":
         return "TLC"
-    return v if v in DEPARTEMENTS else "ELT"
+    return "ELT"
+
+# ==========================================
+# OUTILS DE NETTOYAGE ET D'IMPORT (partagés par l'amorçage automatique et l'administration)
+# ==========================================
+def _txt(valeur):
+    """Texte propre : espaces normalisés, NaN / None / 'nan' -> chaîne vide."""
+    try:
+        if valeur is None or pd.isna(valeur):
+            return ""
+    except Exception:
+        if valeur is None:
+            return ""
+    t = re.sub(r"\s+", " ", str(valeur).replace("\u00a0", " ")).strip()
+    return "" if t.casefold() in {"nan", "none", "nat", "<na>"} else t
+
+
+def _sans_accents(texte):
+    t = unicodedata.normalize("NFKD", str(texte))
+    return "".join(ch for ch in t if not unicodedata.combining(ch))
+
+
+def _cle_nom(texte):
+    """Clé de comparaison d'un nom : sans accents, sans casse, mots triés (NOM Prénom = Prénom NOM)."""
+    mots = re.findall(r"[a-z0-9]+", _sans_accents(texte).lower())
+    return " ".join(sorted(mots))
+
+
+def _matricule(valeur):
+    t = _txt(valeur)
+    return t[:-2] if re.fullmatch(r"\d+\.0", t) else t
+
+
+def _telephone(valeur):
+    t = _matricule(valeur)
+    return "0" + t if re.fullmatch(r"[5-7]\d{8}", t) else t
+
+
+def _nettoyer_colonnes(df):
+    """Retire les espaces parasites des en-têtes (ex. « Département » avec espace final)."""
+    df = df.copy()
+    df.columns = [str(c).strip() for c in df.columns]
+    return df
+
+
+def _colonne(df, *alias):
+    """Retrouve une colonne malgré accents, casse, espaces ou ponctuation."""
+    index = {re.sub(r"[^a-z0-9]+", "", _sans_accents(c).lower()): c for c in df.columns}
+    for a in alias:
+        cle = re.sub(r"[^a-z0-9]+", "", _sans_accents(a).lower())
+        if cle in index:
+            return index[cle]
+    return None
+
+
+def _separer_enseignants(cellule):
+    """Découpe « A / B », « A + B », « A & B », « A, B » en noms individuels distincts."""
+    noms, vus = [], set()
+    for morceau in re.split(r"\s*(?:/|\+|&|,|;)\s*", _txt(cellule)):
+        nom = _txt(morceau)
+        cle = _cle_nom(nom)
+        if cle and cle not in vus and cle not in {"non defini", "nd"}:
+            vus.add(cle)
+            noms.append(nom)
+    return noms
+
+
+def _lire_table(chemin_ou_fichier, nom=None):
+    nom = (nom or str(chemin_ou_fichier)).lower()
+    if nom.endswith(".csv"):
+        return pd.read_csv(chemin_ou_fichier, dtype=str, keep_default_na=False)
+    return pd.read_excel(chemin_ou_fichier, dtype=str, keep_default_na=False)
+
+
+def _compter(table, condition=""):
+    conn = get_connection()
+    try:
+        return int(conn.execute(f"SELECT COUNT(*) FROM {table} {condition}").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def importer_etudiants(df_import):
+    """Importe / met à jour les étudiants. Retourne (ajoutés, mis à jour, ignorés)."""
+    df_i = _nettoyer_colonnes(df_import)
+    c_mat = _colonne(df_i, "Matricule étudiant", "Matricule", "Mat. Etudiant", "Mat Etudiant")
+    c_nom = _colonne(df_i, "Nom")
+    c_pre = _colonne(df_i, "Prénom", "Prenom")
+    if not c_mat or not c_nom:
+        raise ValueError("Colonnes obligatoires absentes : « Matricule étudiant » et « Nom ».")
+    c_email = _colonne(df_i, "Email personnel", "Email", "E-mail")
+    c_tel = _colonne(df_i, "Numéro de téléphone", "Téléphone", "Telephone", "N° de téléphone")
+    c_promo = _colonne(df_i, "Promotion")
+    c_grp = _colonne(df_i, "Groupe")
+    c_sg = _colonne(df_i, "Sous-groupe", "Sous groupe")
+    c_dep = _colonne(df_i, "Département", "Departement")
+
+    conn = get_connection()
+    c = conn.cursor()
+    ajoutes, mis_a_jour, ignores = 0, 0, 0
+    for _, row in df_i.iterrows():
+        mat = _matricule(row.get(c_mat))
+        nom = _txt(row.get(c_nom))
+        prenom = _txt(row.get(c_pre)) if c_pre else ""
+        if not mat or not nom:
+            ignores += 1
+            continue
+        nom_complet = f"{nom} {prenom}".strip()
+        email = _txt(row.get(c_email)) if c_email else ""
+        tel = _telephone(row.get(c_tel)) if c_tel else ""
+        promo = _txt(row.get(c_promo)) if c_promo else ""
+        groupe = _txt(row.get(c_grp)) if c_grp else ""
+        sous_groupe = _txt(row.get(c_sg)) if c_sg else ""
+        dept = normaliser_departement(row.get(c_dep)) if c_dep else "ELT"
+
+        c.execute("SELECT matricule FROM tutores WHERE matricule = ?", (mat,))
+        if c.fetchone():
+            c.execute("""UPDATE tutores SET nom_prenom=?, email=?, telephone=?, promotion=?, groupe=?, sous_groupe=?, departement=?
+                         WHERE matricule=?""",
+                      (nom_complet, email, tel, promo, groupe, sous_groupe, dept, mat))
+            mis_a_jour += 1
+        else:
+            c.execute("""INSERT INTO tutores (matricule, nom_prenom, email, telephone, promotion, groupe, sous_groupe, departement)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                      (mat, nom_complet, email, tel, promo, groupe, sous_groupe, dept))
+            ajoutes += 1
+    conn.commit()
+    conn.close()
+    return ajoutes, mis_a_jour, ignores
+
+
+def importer_edt(df_edt):
+    """Remplace l'emploi du temps et crée les enseignants / matières. Retourne (lignes, enseignants créés)."""
+    df_e = _nettoyer_colonnes(df_edt)
+    cols = {
+        "ens": _colonne(df_e, "Enseignements", "Enseignement", "Matière", "Matiere"),
+        "code": _colonne(df_e, "Code"),
+        "prof": _colonne(df_e, "Enseignants", "Enseignant"),
+        "horaire": _colonne(df_e, "Horaire"),
+        "jour": _colonne(df_e, "Jours", "Jour"),
+        "lieu": _colonne(df_e, "Lieu", "Salle"),
+        "promo": _colonne(df_e, "Promotion"),
+    }
+    manquantes = [n for n, v in {"Enseignements": cols["ens"], "Code": cols["code"], "Enseignants": cols["prof"],
+                                 "Horaire": cols["horaire"], "Jours": cols["jour"], "Lieu": cols["lieu"],
+                                 "Promotion": cols["promo"]}.items() if not v]
+    if manquantes:
+        raise ValueError("Colonnes absentes du fichier EDT : " + ", ".join(manquantes))
+    c_grp = _colonne(df_e, "Groupe")
+    c_sg = _colonne(df_e, "Sous-groupe", "Sous groupe")
+    c_dep = _colonne(df_e, "Département", "Departement")
+
+    conn = get_connection()
+    c = conn.cursor()
+    c.execute("DELETE FROM emploi_du_temps")
+    existants = {}
+    for id_e, nom_e, dep_e in c.execute("SELECT id, nom_prenom, departement FROM enseignants").fetchall():
+        existants[(dep_e, _cle_nom(nom_e))] = id_e
+
+    lignes, crees = 0, 0
+    for _, row in df_e.iterrows():
+        ens = _txt(row.get(cols["ens"]))
+        code = _txt(row.get(cols["code"]))
+        prof = _txt(row.get(cols["prof"]))
+        horaire = _txt(row.get(cols["horaire"]))
+        jour = _txt(row.get(cols["jour"]))
+        lieu = _txt(row.get(cols["lieu"]))
+        promo = _txt(row.get(cols["promo"]))
+        groupe = _txt(row.get(c_grp)) if c_grp else ""
+        s_groupe = _txt(row.get(c_sg)) if c_sg else ""
+        dept = normaliser_departement(row.get(c_dep)) if c_dep else "ELT"
+        if not ens and not prof:
+            continue
+
+        c.execute("""INSERT INTO emploi_du_temps (enseignement, code, enseignant, horaire, jour, lieu, promotion, groupe, sous_groupe, departement)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                  (ens, code, prof, horaire, jour, lieu, promo, groupe, s_groupe, dept))
+        c.execute("INSERT OR IGNORE INTO matieres (code, intitule, semestre, departement, promotion) VALUES (?, ?, ?, ?, ?)",
+                  (code, ens, "S1", dept, promo))
+
+        # Une cellule « A / B » contient deux enseignants distincts : on les crée séparément.
+        for nom_ens in _separer_enseignants(prof):
+            cle = (dept, _cle_nom(nom_ens))
+            if cle not in existants:
+                c.execute("INSERT INTO enseignants (nom_prenom, departement, est_tuteur) VALUES (?, ?, 0)", (nom_ens, dept))
+                existants[cle] = c.lastrowid
+                crees += 1
+        lignes += 1
+    conn.commit()
+    conn.close()
+    return lignes, crees
+
+
+def importer_tuteurs(df_tuteurs):
+    """Active les enseignants tuteurs de la liste (créés s'ils n'existent pas). Retourne (activés, créés)."""
+    df_t = _nettoyer_colonnes(df_tuteurs)
+    c_nom = _colonne(df_t, "Nom et Prénom", "Nom Prénom", "Nom prenom", "Enseignant", "Enseignants", "Nom")
+    c_dep = _colonne(df_t, "Département", "Departement")
+    if not c_nom:
+        raise ValueError("Colonne « Nom et Prénom » absente du fichier des tuteurs.")
+    conn = get_connection()
+    c = conn.cursor()
+    actives, crees = 0, 0
+    for _, row in df_t.iterrows():
+        nom = _txt(row.get(c_nom))
+        if not nom:
+            continue
+        dept = normaliser_departement(row.get(c_dep)) if c_dep else "ELT"
+        cle = _cle_nom(nom)
+        trouve = None
+        for id_e, nom_e in c.execute("SELECT id, nom_prenom FROM enseignants WHERE departement = ?", (dept,)).fetchall():
+            if _cle_nom(nom_e) == cle:
+                trouve = id_e
+                break
+        if trouve is not None:
+            c.execute("UPDATE enseignants SET est_tuteur = 1 WHERE id = ?", (trouve,))
+            actives += 1
+        else:
+            c.execute("INSERT INTO enseignants (nom_prenom, departement, est_tuteur) VALUES (?, ?, 1)", (nom, dept))
+            crees += 1
+    conn.commit()
+    conn.close()
+    return actives, crees
+
+
+# ==========================================
+# AMORÇAGE AUTOMATIQUE DEPUIS LES FICHIERS EXCEL DU DÉPÔT
+# (en ligne, la base SQLite est créée vide : on la remplit avec les fichiers déposés
+#  à côté de app_tutorat.py)
+# ==========================================
+def _cle_fichier(nom):
+    return re.sub(r"[^a-z0-9]+", "", _sans_accents(nom).lower())
+
+
+def chercher_fichiers():
+    """Repère les trois fichiers sources dans le dossier de l'application. {rôle: Path ou None}."""
+    dossiers = []
+    for d in (BASE_DIR, BASE_DIR / "data", BASE_DIR / "donnees", Path.cwd()):
+        if d.is_dir() and d not in dossiers:
+            dossiers.append(d)
+    trouves = {"edt": [], "tuteurs": [], "etudiants": []}
+    for d in dossiers:
+        for p in d.iterdir():
+            if not p.is_file() or p.suffix.lower() not in (".xlsx", ".xls", ".csv") or p.name.startswith("~$"):
+                continue
+            n = _cle_fichier(p.stem)
+            if "dataedt" in n or n.startswith("edt"):
+                trouves["edt"].append(p)
+            elif "tuteur" in n and "tutorat" not in n:
+                trouves["tuteurs"].append(p)
+            elif "tutorat" in n and ("etudiant" in n or "liste" in n):
+                trouves["etudiants"].append(p)
+    # Plusieurs versions : la plus récente, puis le nom le plus « grand » (ex. …_1 avant …)
+    return {role: (sorted(lst, key=lambda p: (p.stat().st_mtime, p.name))[-1] if lst else None)
+            for role, lst in trouves.items()}
+
+
+def amorcer_depuis_fichiers(forcer=False):
+    """Charge les fichiers Excel du dépôt dans la base.
+
+    forcer=False : uniquement pour les tables vides (aucune donnée en ligne n'est écrasée).
+    forcer=True  : recharge tous les fichiers trouvés (étudiants et tuteurs en mise à jour,
+                   EDT remplacé comme dans l'import administrateur).
+    Retourne la liste des messages du rapport."""
+    rapport = []
+    fichiers = chercher_fichiers()
+
+    def _lire(p):
+        return _lire_table(str(p), p.name)
+
+    try:
+        if fichiers["edt"] and (forcer or _compter("emploi_du_temps") == 0):
+            lignes, crees = importer_edt(_lire(fichiers["edt"]))
+            rapport.append(f"✅ EDT chargé depuis « {fichiers['edt'].name} » : {lignes} lignes, {crees} enseignant(s) créé(s).")
+        if fichiers["tuteurs"] and (forcer or _compter("enseignants", "WHERE est_tuteur = 1") == 0):
+            act, cre = importer_tuteurs(_lire(fichiers["tuteurs"]))
+            rapport.append(f"✅ Tuteurs chargés depuis « {fichiers['tuteurs'].name} » : {act + cre} tuteur(s) actif(s).")
+        if fichiers["etudiants"] and (forcer or _compter("tutores") == 0):
+            aj, mj, ig = importer_etudiants(_lire(fichiers["etudiants"]))
+            rapport.append(f"✅ Étudiants chargés depuis « {fichiers['etudiants'].name} » : {aj} ajouté(s), {mj} mis à jour"
+                           + (f", {ig} ignoré(s)." if ig else "."))
+    except Exception as exc:
+        rapport.append(f"❌ Chargement automatique interrompu : {exc}")
+    return rapport
+
+
+# Amorçage : si la base est vide (cas d'un premier démarrage en ligne), on la remplit
+# automatiquement avec les fichiers Excel déposés à côté de l'application.
+_rapport_amorcage = amorcer_depuis_fichiers()
+if _rapport_amorcage:
+    st.session_state["rapport_amorcage"] = _rapport_amorcage
 
 # --- MENU LATÉRAL ---
 st.sidebar.title("🎓 Tutorat - FGE")
@@ -138,6 +438,27 @@ if menu == "🏠 Tableau de Bord":
         st.metric("Enseignants Tuteurs Actifs", nb_tuteurs_global)
         st.caption(f"**Détail :** {str_details_tuteurs}")
     col3.metric("Requêtes / Demandes", nb_req)
+
+    for _msg in st.session_state.get("rapport_amorcage", []):
+        (st.error if _msg.startswith("❌") else st.success)(_msg)
+
+    if nb_etudiants == 0 and nb_tuteurs_global == 0:
+        st.warning("⚠️ **La base de données est vide.** L'application en ligne utilise sa propre base SQLite, "
+                   "créée vide au démarrage : les données de votre ordinateur (localhost) n'y sont pas.")
+        _f_detectes = chercher_fichiers()
+        st.markdown("**Fichiers sources recherchés à côté de `app_tutorat.py` :**")
+        for _role, _libelle in [("etudiants", "Liste des étudiants (nom contenant « TUTORAT »)"),
+                                ("tuteurs", "Liste des tuteurs (ex. tuteurs_departement_ELT.xlsx)"),
+                                ("edt", "Emploi du temps (ex. dataEDT-ELT-S1-2027.xlsx)")]:
+            if _f_detectes[_role]:
+                st.markdown(f"- ✅ {_libelle} : `{_f_detectes[_role].name}`")
+            else:
+                st.markdown(f"- ❌ {_libelle} : **introuvable**")
+        st.info("Déposez ces fichiers dans le dépôt GitHub, dans le même dossier que `app_tutorat.py`, puis redémarrez "
+                "l'application. Vous pouvez aussi tout importer depuis **⚙️ Administration** (mot de passe requis).")
+        if st.button("🔄 Charger maintenant depuis les fichiers du dépôt", key="btn_amorcage_dashboard"):
+            st.session_state["rapport_amorcage"] = amorcer_depuis_fichiers()
+            st.rerun()
 
 # ==========================================
 # 2. ESPACE ÉTUDIANT
@@ -462,7 +783,10 @@ elif menu == "👨‍🏫 Espace Enseignant":
 elif menu == "⚙️ Administration":
     st.title("⚙️ Administration de la Plateforme")
     
-    ADMIN_PASSWORD = "admin"
+    try:
+        ADMIN_PASSWORD = str(st.secrets.get("ADMIN_PASSWORD", "admin"))
+    except Exception:
+        ADMIN_PASSWORD = "admin"
     password_input = st.text_input("Mot de passe administrateur", type="password")
     
     if password_input != ADMIN_PASSWORD:
@@ -472,12 +796,13 @@ elif menu == "⚙️ Administration":
     else:
         st.success("✅ Accès administrateur autorisé.")
         
-        tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
             "📥 Import Étudiants", 
             "📅 Importer EDT & Enseignants", 
             "👥 Activer les Tuteurs", 
             "📊 Historique & Stats",
-            "📋 Supervision Globale"
+            "📋 Supervision Globale",
+            "💾 Sauvegarde & Restauration"
         ])
         
         with tab1:
@@ -485,34 +810,12 @@ elif menu == "⚙️ Administration":
             uploaded_file = st.file_uploader("Fichier Excel étudiants", type=["csv", "xlsx"], key="up_etu")
             if uploaded_file is not None:
                 try:
-                    df_import = pd.read_csv(uploaded_file) if uploaded_file.name.endswith('.csv') else pd.read_excel(uploaded_file)
+                    df_import = _lire_table(uploaded_file, uploaded_file.name)
                     st.write("Aperçu :", df_import.head())
                     if st.button("Lancer l'importation étudiants"):
-                        conn = get_connection()
-                        c = conn.cursor()
-                        importes, mis_a_jour = 0, 0
-                        for _, row in df_import.iterrows():
-                            mat = str(row['Matricule étudiant']).strip()
-                            nom_complet = f"{str(row['Nom']).strip()} {str(row['Prénom']).strip()}"
-                            email = str(row.get('Email personnel', '')).strip()
-                            tel = str(row.get('Numéro de téléphone', '')).strip()
-                            promo = str(row.get('Promotion', '')).strip()
-                            groupe = str(row.get('Groupe', '')).strip()
-                            sous_groupe = str(row.get('Sous-groupe', '')).strip()
-                            dept = normaliser_departement(row.get('Département', 'ELT'))
-                            
-                            c.execute("SELECT matricule FROM tutores WHERE matricule = ?", (mat,))
-                            if c.fetchone():
-                                c.execute("""UPDATE tutores SET nom_prenom=?, email=?, telephone=?, promotion=?, groupe=?, sous_groupe=?, departement=? WHERE matricule=?""",
-                                          (nom_complet, email, tel, promo, groupe, sous_groupe, dept, mat))
-                                mis_a_jour += 1
-                            else:
-                                c.execute("INSERT INTO tutores VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                                          (mat, nom_complet, email, tel, promo, groupe, sous_groupe, dept))
-                                importes += 1
-                        conn.commit()
-                        conn.close()
-                        st.success(f"✅ Import terminé : {importes} ajoutés, {mis_a_jour} mis à jour.")
+                        importes, mis_a_jour, ignores = importer_etudiants(df_import)
+                        st.success(f"✅ Import terminé : {importes} ajoutés, {mis_a_jour} mis à jour"
+                                   + (f", {ignores} ligne(s) ignorée(s) (matricule ou nom manquant)." if ignores else "."))
                 except Exception as e:
                     st.error(f"Erreur : {e}")
 
@@ -521,49 +824,29 @@ elif menu == "⚙️ Administration":
             edt_file = st.file_uploader("Choisir le fichier dataEDT", type=["xlsx", "csv"], key="up_edt")
             if edt_file is not None:
                 try:
-                    df_edt = pd.read_csv(edt_file) if edt_file.name.endswith('.csv') else pd.read_excel(edt_file)
+                    df_edt = _lire_table(edt_file, edt_file.name)
                     st.write("Aperçu du fichier EDT :", df_edt.head())
                     
                     if st.button("Importer l'EDT et extraire les enseignants/matières"):
-                        conn = get_connection()
-                        c = conn.cursor()
-                        c.execute("DELETE FROM emploi_du_temps")
-                        
-                        count = 0
-                        for _, row in df_edt.iterrows():
-                            ens = str(row['Enseignements']).strip()
-                            code = str(row['Code']).strip()
-                            prof = str(row['Enseignants']).strip()
-                            horaire = str(row['Horaire']).strip()
-                            jour = str(row['Jours']).strip()
-                            lieu = str(row['Lieu']).strip()
-                            promo = str(row['Promotion']).strip()
-                            groupe = str(row.get('Groupe', '')).strip()
-                            s_groupe = str(row.get('Sous-groupe', '')).strip()
-                            dept = normaliser_departement(row.get('Département', 'ELT'))
-                            
-                            c.execute("""INSERT INTO emploi_du_temps (enseignement, code, enseignant, horaire, jour, lieu, promotion, groupe, sous_groupe, departement) 
-                                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                                      (ens, code, prof, horaire, jour, lieu, promo, groupe, s_groupe, dept))
-                            
-                            c.execute("INSERT OR IGNORE INTO matieres (code, intitule, semestre, departement, promotion) VALUES (?, ?, ?, ?, ?)",
-                                      (code, ens, "S1", dept, promo))
-                            
-                            if prof and prof.lower() != "nan":
-                                c.execute("SELECT id FROM enseignants WHERE nom_prenom = ? AND departement = ?", (prof, dept))
-                                if not c.fetchone():
-                                    c.execute("INSERT INTO enseignants (nom_prenom, departement, est_tuteur) VALUES (?, ?, 0)", (prof, dept))
-                            
-                            count += 1
-                            
-                        conn.commit()
-                        conn.close()
-                        st.success(f"✅ Emploi du temps importé ({count} lignes) !")
+                        count, nb_ens_crees = importer_edt(df_edt)
+                        st.success(f"✅ Emploi du temps importé ({count} lignes, {nb_ens_crees} enseignant(s) ajouté(s)) !")
                 except Exception as e:
                     st.error(f"Erreur : {e}")
 
         with tab3:
             st.subheader("👥 Sélection progressive et Export Excel des Enseignants Tuteurs")
+            with st.expander("📥 Importer une liste de tuteurs (fichier Excel « Nom et Prénom » / « Département »)"):
+                fichier_tuteurs = st.file_uploader("Fichier des tuteurs", type=["xlsx", "csv"], key="up_tuteurs")
+                if fichier_tuteurs is not None:
+                    try:
+                        df_tut_import = _lire_table(fichier_tuteurs, fichier_tuteurs.name)
+                        st.write("Aperçu :", df_tut_import.head())
+                        if st.button("Activer ces enseignants comme tuteurs", key="btn_import_tuteurs"):
+                            nb_act, nb_cre = importer_tuteurs(df_tut_import)
+                            st.success(f"✅ {nb_act + nb_cre} tuteur(s) activé(s) ({nb_cre} créé(s) car absents de l'EDT).")
+                            st.rerun()
+                    except Exception as e:
+                        st.error(f"Erreur : {e}")
             dept_choisi = st.selectbox("1️⃣ Choisir le Département", DEPARTEMENTS, key="admin_select_dept")
             
             conn = get_connection()
@@ -683,3 +966,84 @@ elif menu == "⚙️ Administration":
             """, conn)
             conn.close()
             st.dataframe(df_all_req, use_container_width=True)
+            
+            if df_all_req.empty:
+                st.info("Aucune requête enregistrée pour le moment.")
+            else:
+                col_p1, col_p2, col_p3 = st.columns(3)
+                col_p1.metric("Total des requêtes", len(df_all_req))
+                col_p2.metric("✅ Traitées", int((df_all_req['statut'] == 'Traitée').sum()))
+                col_p3.metric("⏳ En attente", int((df_all_req['statut'] != 'Traitée').sum()))
+                st.dataframe(df_all_req, use_container_width=True)
+
+                output_sup = io.BytesIO()
+                with pd.ExcelWriter(output_sup, engine='openpyxl') as writer:
+                    df_all_req.to_excel(writer, index=False, sheet_name='Supervision_Globale')
+                st.download_button(
+                    label="📥 Télécharger la supervision globale en Excel (.xlsx)",
+                    data=output_sup.getvalue(),
+                    file_name="supervision_globale_tutorat.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="dl_supervision_globale"
+                )
+
+        with tab6:
+            st.subheader("💾 Sauvegarde et restauration de la base de données")
+            st.warning("⚠️ Sur un hébergement en ligne (ex. Streamlit Community Cloud), le disque est **temporaire** : "
+                       "la base SQLite et les documents joints sont effacés à chaque redémarrage ou redéploiement. "
+                       "Téléchargez régulièrement une sauvegarde ; les étudiants, l'EDT et les tuteurs sont, eux, "
+                       "rechargés automatiquement depuis les fichiers Excel du dépôt.")
+
+            col_b1, col_b2, col_b3, col_b4 = st.columns(4)
+            col_b1.metric("Étudiants", _compter("tutores"))
+            col_b2.metric("Enseignants", _compter("enseignants"))
+            col_b3.metric("Tuteurs actifs", _compter("enseignants", "WHERE est_tuteur = 1"))
+            col_b4.metric("Requêtes", _compter("requetes"))
+            st.caption(f"Base : `{DB_PATH}` — lignes d'EDT : {_compter('emploi_du_temps')}")
+
+            st.markdown("#### 1️⃣ Télécharger une sauvegarde")
+            if os.path.exists(DB_PATH):
+                with open(DB_PATH, "rb") as f_db:
+                    octets_db = f_db.read()
+                st.download_button(
+                    label="📥 Télécharger la base complète (.db)",
+                    data=octets_db,
+                    file_name=f"sauvegarde_tutorat_{datetime.now().strftime('%Y%m%d_%H%M')}.db",
+                    mime="application/octet-stream",
+                    key="dl_sauvegarde_db"
+                )
+
+            st.markdown("#### 2️⃣ Restaurer une sauvegarde")
+            fichier_db = st.file_uploader("Fichier de sauvegarde (.db)", type=["db"], key="up_restauration_db")
+            confirmer_restauration = st.checkbox("Je confirme le remplacement de la base actuelle par ce fichier.", key="chk_restauration")
+            if fichier_db is not None and st.button("♻️ Restaurer cette sauvegarde", disabled=not confirmer_restauration, key="btn_restauration"):
+                chemin_tmp = DB_PATH + ".tmp"
+                try:
+                    with open(chemin_tmp, "wb") as f_tmp:
+                        f_tmp.write(fichier_db.getbuffer())
+                    conn_test = sqlite3.connect(chemin_tmp)
+                    tables_ok = {r[0] for r in conn_test.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    conn_test.close()
+                    manquantes = {"tutores", "enseignants", "emploi_du_temps", "requetes"} - tables_ok
+                    if manquantes:
+                        os.remove(chemin_tmp)
+                        st.error("Fichier invalide : tables absentes (" + ", ".join(sorted(manquantes)) + ").")
+                    else:
+                        if os.path.exists(DB_PATH):
+                            os.replace(DB_PATH, DB_PATH + ".bak")
+                        os.replace(chemin_tmp, DB_PATH)
+                        st.success("✅ Base restaurée (l'ancienne base est conservée sous .bak).")
+                        st.rerun()
+                except Exception as e:
+                    st.error(f"Restauration impossible : {e}")
+
+            st.markdown("#### 3️⃣ Recharger depuis les fichiers Excel du dépôt")
+            fichiers_dep = chercher_fichiers()
+            for role, libelle in [("etudiants", "Étudiants"), ("tuteurs", "Tuteurs"), ("edt", "Emploi du temps")]:
+                st.markdown(f"- {'✅' if fichiers_dep[role] else '❌'} {libelle} : "
+                            + (f"`{fichiers_dep[role].name}`" if fichiers_dep[role] else "introuvable"))
+            st.caption("Étudiants et tuteurs sont mis à jour sans suppression ; l'EDT est remplacé (comme l'import administrateur). "
+                       "Les requêtes déjà déposées ne sont jamais supprimées.")
+            if st.button("🔄 Recharger tous les fichiers du dépôt", key="btn_recharger_depot"):
+                for msg in amorcer_depuis_fichiers(forcer=True):
+                    (st.error if msg.startswith("❌") else st.success)(msg)
