@@ -125,6 +125,17 @@ def init_db():
                     FOREIGN KEY (matricule) REFERENCES tutores(matricule)
                 )''')
 
+    c.execute('''CREATE TABLE IF NOT EXISTS affectations_groupes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    departement TEXT NOT NULL,
+                    promotion TEXT NOT NULL,
+                    groupe TEXT NOT NULL,
+                    id_enseignant INTEGER NOT NULL,
+                    date_affectation TEXT NOT NULL,
+                    UNIQUE(departement, promotion, groupe),
+                    FOREIGN KEY (id_enseignant) REFERENCES enseignants(id)
+                )''')
+
     conn.commit()
     conn.close()
 
@@ -132,6 +143,22 @@ init_db()
 
 def get_connection():
     return sqlite3.connect(DB_PATH)
+
+
+def _tuteur_du_groupe(departement, promotion, groupe):
+    """Retourne le tuteur affecté au groupe pédagogique."""
+    conn = get_connection()
+    try:
+        return conn.execute(
+            """SELECT e.id, e.nom_prenom, e.departement
+               FROM affectations_groupes ag
+               JOIN enseignants e ON e.id = ag.id_enseignant
+               WHERE ag.departement = ? AND ag.promotion = ? AND ag.groupe = ?
+                 AND e.est_tuteur = 1""",
+            (departement, promotion, groupe)
+        ).fetchone()
+    finally:
+        conn.close()
 
 
 def _hachage_mot_de_passe(mot_de_passe, sel=None):
@@ -721,20 +748,17 @@ elif menu == "👨‍🎓 Espace Étudiant":
     
         with tab1:
             st.subheader("Identification par Matricule")
-            st.info("💡 Tapez votre **Matricule** et appuyez sur Entrée : vos informations s'affichent automatiquement.")
-        
-            matricule_input = st.text_input("Entrez votre Matricule *", key="mat_prof").strip()
-        
-            etudiant_trouve = None
-            if matricule_input:
-                conn = get_connection()
-                df_etu = pd.read_sql("SELECT * FROM tutores WHERE matricule = ?", conn, params=(matricule_input,))
-                conn.close()
-                if not df_etu.empty:
-                    etudiant_trouve = df_etu.iloc[0]
-                    st.success(f"✅ Étudiant reconnu : **{etudiant_trouve['nom_prenom']}** | Promo: **{etudiant_trouve['promotion']}** | Groupe: **{etudiant_trouve['groupe']}** | S-Grp: **{etudiant_trouve['sous_groupe']}**")
-                else:
-                    st.warning("⚠️ Matricule non trouvé. Enregistrez votre fiche ci-dessous.")
+            st.info("Votre profil est automatiquement rattaché au matricule utilisé pour votre connexion sécurisée.")
+            matricule_input = matricule_session
+
+            conn = get_connection()
+            df_etu = pd.read_sql("SELECT * FROM tutores WHERE matricule = ?", conn, params=(matricule_input,))
+            conn.close()
+            etudiant_trouve = df_etu.iloc[0] if not df_etu.empty else None
+            if etudiant_trouve is not None:
+                st.success(f"✅ Étudiant reconnu : **{etudiant_trouve['nom_prenom']}** | Promo: **{etudiant_trouve['promotion']}** | Groupe: **{etudiant_trouve['groupe']}** | S-Grp: **{etudiant_trouve['sous_groupe']}**")
+            else:
+                st.error("Votre fiche étudiant n'est plus présente dans la liste officielle. Contactez l'administration.")
 
             def_nom = etudiant_trouve['nom_prenom'] if etudiant_trouve is not None else ""
             def_email = etudiant_trouve['email'] if etudiant_trouve is not None else ""
@@ -746,41 +770,39 @@ elif menu == "👨‍🎓 Espace Étudiant":
             idx_dept = DEPARTEMENTS.index(def_dept)
 
             with st.form("form_profil_etu"):
-                nom = st.text_input("Nom et Prénom *", value=def_nom)
+                st.text_input("Nom et Prénom", value=def_nom, disabled=True)
                 col_d, col_p = st.columns(2)
                 with col_d:
-                    dept = st.selectbox("Département", DEPARTEMENTS, index=idx_dept)
+                    st.text_input("Département", value=def_dept, disabled=True)
                 with col_p:
-                    promo = st.text_input("Promotion (ex: ING1, M1...)", value=def_promo)
-            
+                    st.text_input("Promotion", value=def_promo, disabled=True)
+
                 col_g, col_sg = st.columns(2)
                 with col_g:
-                    groupe = st.text_input("Groupe", value=def_grp)
+                    st.text_input("Groupe", value=def_grp, disabled=True)
                 with col_sg:
-                    sous_groupe = st.text_input("Sous-groupe", value=def_sgrp)
-            
+                    st.text_input("Sous-groupe", value=def_sgrp, disabled=True)
+
                 col_e, col_t = st.columns(2)
                 with col_e:
                     email = st.text_input("Email personnel", value=def_email)
                 with col_t:
                     tel = st.text_input("N° de Téléphone", value=def_tel)
-            
-                if st.form_submit_button("Enregistrer / Mettre à jour mon profil"):
-                    if matricule_input and nom:
-                        conn = get_connection()
-                        c = conn.cursor()
-                        c.execute("""INSERT OR REPLACE INTO tutores (matricule, nom_prenom, email, telephone, promotion, groupe, sous_groupe, departement)
-                                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                                  (matricule_input, nom, email, tel, promo, groupe, sous_groupe, dept))
-                        conn.commit()
-                        conn.close()
-                        st.success("Profil enregistré avec succès !")
-                    else:
-                        st.error("Veuillez renseigner le matricule et le nom.")
+
+                if st.form_submit_button("Mettre à jour mes coordonnées"):
+                    conn = get_connection()
+                    conn.execute(
+                        "UPDATE tutores SET email = ?, telephone = ? WHERE matricule = ?",
+                        (email, tel, matricule_input)
+                    )
+                    conn.commit()
+                    conn.close()
+                    st.success("Coordonnées mises à jour. Le groupe et la promotion restent ceux du fichier officiel.")
 
         with tab2:
             st.subheader("💬 Envoyer une requête et récupérer les réponses / documents")
-            mat_req = st.text_input("Confirmez votre Matricule *", key="mat_demande").strip()
+            mat_req = matricule_session
+            st.caption(f"Matricule connecté : **{mat_req}**")
         
             conn = get_connection()
             etu_req = None
@@ -793,11 +815,9 @@ elif menu == "👨‍🎓 Espace Étudiant":
                     st.warning("⚠️ Matricule inconnu. Veuillez d'abord remplir votre profil dans l'onglet précédent.")
 
             if etu_req is not None:
-                tuteurs_df = pd.read_sql("SELECT id, nom_prenom, departement FROM enseignants WHERE est_tuteur = 1 AND departement = ? ORDER BY nom_prenom", 
-                                         conn, params=(etu_req['departement'],))
-                if tuteurs_df.empty:
-                    tuteurs_df = pd.read_sql("SELECT id, nom_prenom, departement FROM enseignants WHERE est_tuteur = 1 ORDER BY nom_prenom", conn)
-            
+                tuteur_affecte = _tuteur_du_groupe(
+                    etu_req['departement'], etu_req['promotion'], etu_req['groupe']
+                )
                 matieres_df = pd.read_sql("""
                     SELECT DISTINCT code, enseignement, enseignant 
                     FROM emploi_du_temps 
@@ -812,11 +832,15 @@ elif menu == "👨‍🎓 Espace Étudiant":
                     else:
                         choix_matiere = st.text_input("Intitulé de la matière / sujet :")
                 
-                    if not tuteurs_df.empty:
-                        options_tut = tuteurs_df['id'].astype(str) + " - " + tuteurs_df['nom_prenom'] + " [" + tuteurs_df['departement'] + "]"
-                        choix_ens = st.selectbox("Choisir l'Enseignant Tuteur", options_tut)
+                    if tuteur_affecte:
+                        st.success(f"👨‍🏫 Votre enseignant tuteur attribué : **{tuteur_affecte[1]}**")
+                        choix_ens = str(tuteur_affecte[0])
                     else:
-                        st.error("⚠️ Aucun enseignant tuteur actif.")
+                        st.error(
+                            "Aucun enseignant tuteur n'est encore affecté à votre groupe "
+                            f"({etu_req['departement']} – {etu_req['promotion']} – {etu_req['groupe']}). "
+                            "Veuillez contacter l'administration."
+                        )
                         choix_ens = None
 
                     objet = st.text_input("Objet de la demande (ex: Demande de document, correction TD...)")
@@ -989,13 +1013,38 @@ elif menu == "👨‍🏫 Espace Enseignant":
             FROM requetes r
             JOIN tutores t ON r.matricule_tutore = t.matricule
             WHERE r.id_enseignant = ?
+              AND EXISTS (
+                SELECT 1 FROM affectations_groupes ag
+                WHERE ag.id_enseignant = ?
+                  AND ag.departement = t.departement
+                  AND ag.promotion = t.promotion
+                  AND ag.groupe = t.groupe
+            )
             ORDER BY r.id DESC
         """
-        mes_requetes_prof = pd.read_sql(query, conn, params=(id_prof,))
+        mes_requetes_prof = pd.read_sql(query, conn, params=(id_prof, id_prof))
+        mes_groupes_df = pd.read_sql("""
+            SELECT t.matricule AS Matricule, t.nom_prenom AS Etudiant,
+                   t.departement AS Département, t.promotion AS Promotion,
+                   t.groupe AS Groupe, t.sous_groupe AS Sous_groupe
+            FROM tutores t
+            JOIN affectations_groupes ag
+              ON ag.departement = t.departement
+             AND ag.promotion = t.promotion
+             AND ag.groupe = t.groupe
+            WHERE ag.id_enseignant = ?
+            ORDER BY t.promotion, t.groupe, t.nom_prenom
+        """, conn, params=(id_prof,))
         conn.close()
-        
+
+        st.markdown("### 👥 Mes étudiants tutorés")
+        st.metric("Étudiants dans mes groupes", len(mes_groupes_df))
+        if mes_groupes_df.empty:
+            st.info("Aucun groupe ne vous est encore affecté par l'administration.")
+        else:
+            st.dataframe(mes_groupes_df, use_container_width=True, hide_index=True)
         st.markdown("---")
-        
+
         if mes_requetes_prof.empty:
             st.info("Vous n'avez aucune tâche ou requête assignée pour le moment.")
         else:
@@ -1080,11 +1129,31 @@ elif menu == "👨‍🏫 Espace Enseignant":
                         with open(chemin_doc_sauvegarde, "wb") as f:
                             f.write(uploaded_doc.getbuffer())
                         
-                        c.execute("UPDATE requetes SET reponse_enseignant = ?, document_joint = ?, statut = ? WHERE id = ? AND id_enseignant = ?",
-                                  (reponse_texte, chemin_doc_sauvegarde, statut_choix, id_req, id_prof))
+                        c.execute("""UPDATE requetes
+                                     SET reponse_enseignant = ?, document_joint = ?, statut = ?
+                                     WHERE id = ? AND id_enseignant = ?
+                                       AND matricule_tutore IN (
+                                           SELECT t.matricule FROM tutores t
+                                           JOIN affectations_groupes ag
+                                             ON ag.departement = t.departement
+                                            AND ag.promotion = t.promotion
+                                            AND ag.groupe = t.groupe
+                                           WHERE ag.id_enseignant = ?
+                                       )""",
+                                  (reponse_texte, chemin_doc_sauvegarde, statut_choix, id_req, id_prof, id_prof))
                     else:
-                        c.execute("UPDATE requetes SET reponse_enseignant = ?, statut = ? WHERE id = ? AND id_enseignant = ?",
-                                  (reponse_texte, statut_choix, id_req, id_prof))
+                        c.execute("""UPDATE requetes
+                                     SET reponse_enseignant = ?, statut = ?
+                                     WHERE id = ? AND id_enseignant = ?
+                                       AND matricule_tutore IN (
+                                           SELECT t.matricule FROM tutores t
+                                           JOIN affectations_groupes ag
+                                             ON ag.departement = t.departement
+                                            AND ag.promotion = t.promotion
+                                            AND ag.groupe = t.groupe
+                                           WHERE ag.id_enseignant = ?
+                                       )""",
+                                  (reponse_texte, statut_choix, id_req, id_prof, id_prof))
                                   
                     conn.commit()
                     conn.close()
@@ -1110,7 +1179,7 @@ elif menu == "⚙️ Administration":
     else:
         st.success("✅ Accès administrateur autorisé.")
         
-        tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
+        tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
             "📥 Import Étudiants",
             "📅 Importer EDT & Enseignants",
             "👥 Activer les Tuteurs",
@@ -1118,7 +1187,8 @@ elif menu == "⚙️ Administration":
             "📋 Supervision Globale",
             "💾 Sauvegarde & Restauration",
             "🔐 Réinitialisation enseignants",
-            "🎓 Réinitialisation étudiants"
+            "🎓 Réinitialisation étudiants",
+            "🧩 Répartition des groupes"
         ])
         
         with tab1:
@@ -1495,3 +1565,155 @@ elif menu == "⚙️ Administration":
                                 conn.close()
                                 st.warning("Cette demande a déjà été traitée.")
 
+
+
+        with tab9:
+            st.subheader("🧩 Répartition des étudiants par groupe et affectation des enseignants tuteurs")
+            st.info(
+                "Chaque groupe est identifié par le Département + la Promotion + le Groupe. "
+                "Un seul enseignant tuteur peut être affecté à chaque groupe. "
+                "Les sous-groupes restent rattachés au même tuteur."
+            )
+
+            conn = get_connection()
+            groupes_df = pd.read_sql("""
+                SELECT departement AS Département, promotion AS Promotion,
+                       groupe AS Groupe, COUNT(*) AS Effectif
+                FROM tutores
+                WHERE TRIM(COALESCE(groupe, '')) <> ''
+                GROUP BY departement, promotion, groupe
+                ORDER BY departement, promotion, groupe
+            """, conn)
+            affectations_existantes = pd.read_sql("""
+                SELECT ag.departement, ag.promotion, ag.groupe,
+                       ag.id_enseignant, e.nom_prenom AS enseignant
+                FROM affectations_groupes ag
+                JOIN enseignants e ON e.id = ag.id_enseignant
+            """, conn)
+            conn.close()
+
+            if groupes_df.empty:
+                st.warning("Aucun groupe étudiant n'est disponible. Importez d'abord le fichier Excel des étudiants.")
+            else:
+                st.markdown("#### État actuel des groupes")
+                vue_groupes = groupes_df.merge(
+                    affectations_existantes,
+                    left_on=["Département", "Promotion", "Groupe"],
+                    right_on=["departement", "promotion", "groupe"],
+                    how="left"
+                )
+                vue_groupes = vue_groupes[["Département", "Promotion", "Groupe", "Effectif", "enseignant"]]
+                vue_groupes = vue_groupes.rename(columns={"enseignant": "Enseignant tuteur"})
+                st.dataframe(vue_groupes.fillna("Non affecté"), use_container_width=True, hide_index=True)
+
+                st.markdown("---")
+                st.markdown("#### Affecter ou modifier les enseignants tuteurs")
+                st.caption(
+                    "Sélectionnez un enseignant pour chaque groupe, puis cliquez sur Enregistrer. "
+                    "Choisir « Non affecté » retire l'affectation du groupe."
+                )
+
+                with st.form("form_affectations_groupes"):
+                    selections_affectations = []
+                    for _, groupe_row in groupes_df.iterrows():
+                        dept_g = str(groupe_row["Département"])
+                        promo_g = str(groupe_row["Promotion"])
+                        groupe_g = str(groupe_row["Groupe"])
+                        effectif_g = int(groupe_row["Effectif"])
+
+                        conn_g = get_connection()
+                        enseignants_g = pd.read_sql(
+                            """SELECT id, nom_prenom FROM enseignants
+                               WHERE est_tuteur = 1 AND departement = ?
+                               ORDER BY nom_prenom""",
+                            conn_g, params=(dept_g,)
+                        )
+                        affectation_g = conn_g.execute(
+                            """SELECT id_enseignant FROM affectations_groupes
+                               WHERE departement = ? AND promotion = ? AND groupe = ?""",
+                            (dept_g, promo_g, groupe_g)
+                        ).fetchone()
+                        conn_g.close()
+
+                        libelle_groupe = f"{dept_g} | {promo_g} | {groupe_g} — {effectif_g} étudiant(s)"
+                        if enseignants_g.empty:
+                            st.warning(f"{libelle_groupe} : aucun tuteur actif dans ce département.")
+                            selections_affectations.append((dept_g, promo_g, groupe_g, None))
+                            continue
+
+                        options_ids = [None] + [int(v) for v in enseignants_g["id"].tolist()]
+                        noms_par_id = {
+                            int(row["id"]): str(row["nom_prenom"])
+                            for _, row in enseignants_g.iterrows()
+                        }
+                        noms_options = ["— Non affecté —"] + [
+                            f"{noms_par_id[i]} (ID {i})" for i in options_ids[1:]
+                        ]
+                        valeur_actuelle = int(affectation_g[0]) if affectation_g else None
+                        index_actuel = options_ids.index(valeur_actuelle) if valeur_actuelle in options_ids else 0
+                        choix_nom = st.selectbox(
+                            libelle_groupe,
+                            options=noms_options,
+                            index=index_actuel,
+                            key=f"affectation_{dept_g}_{promo_g}_{groupe_g}"
+                        )
+                        id_choisi = None
+                        if choix_nom != "— Non affecté —":
+                            id_choisi = int(choix_nom.rsplit("ID ", 1)[1].rstrip(")"))
+                        selections_affectations.append((dept_g, promo_g, groupe_g, id_choisi))
+
+                    valider_affectations = st.form_submit_button("💾 Enregistrer toutes les affectations")
+
+                if valider_affectations:
+                    conn = get_connection()
+                    c = conn.cursor()
+                    date_aff = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    for dept_g, promo_g, groupe_g, id_choisi in selections_affectations:
+                        if id_choisi is None:
+                            c.execute(
+                                "DELETE FROM affectations_groupes WHERE departement = ? AND promotion = ? AND groupe = ?",
+                                (dept_g, promo_g, groupe_g)
+                            )
+                        else:
+                            c.execute(
+                                """INSERT INTO affectations_groupes
+                                   (departement, promotion, groupe, id_enseignant, date_affectation)
+                                   VALUES (?, ?, ?, ?, ?)
+                                   ON CONFLICT(departement, promotion, groupe) DO UPDATE SET
+                                   id_enseignant = excluded.id_enseignant,
+                                   date_affectation = excluded.date_affectation""",
+                                (dept_g, promo_g, groupe_g, id_choisi, date_aff)
+                            )
+                    conn.commit()
+                    conn.close()
+                    st.success("Toutes les affectations ont été enregistrées.")
+                    st.rerun()
+
+                st.markdown("---")
+                st.markdown("#### Export de la répartition")
+                conn = get_connection()
+                export_groupes = pd.read_sql("""
+                    SELECT t.departement AS Département, t.promotion AS Promotion,
+                           t.groupe AS Groupe, t.sous_groupe AS [Sous-groupe],
+                           t.matricule AS Matricule, t.nom_prenom AS [Nom et prénom],
+                           e.nom_prenom AS [Enseignant tuteur]
+                    FROM tutores t
+                    LEFT JOIN affectations_groupes ag
+                      ON ag.departement = t.departement
+                     AND ag.promotion = t.promotion
+                     AND ag.groupe = t.groupe
+                    LEFT JOIN enseignants e ON e.id = ag.id_enseignant
+                    ORDER BY t.departement, t.promotion, t.groupe, t.sous_groupe, t.nom_prenom
+                """, conn)
+                conn.close()
+                st.dataframe(export_groupes, use_container_width=True, hide_index=True)
+                output_rep = io.BytesIO()
+                with pd.ExcelWriter(output_rep, engine="openpyxl") as writer:
+                    export_groupes.to_excel(writer, index=False, sheet_name="Repartition_Tutorat")
+                st.download_button(
+                    "📥 Télécharger la répartition complète en Excel",
+                    data=output_rep.getvalue(),
+                    file_name="repartition_etudiants_tuteurs.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="dl_repartition_groupes"
+                )
