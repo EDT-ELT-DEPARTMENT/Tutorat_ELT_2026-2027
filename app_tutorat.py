@@ -132,9 +132,41 @@ def init_db():
                     groupe TEXT NOT NULL,
                     id_enseignant INTEGER NOT NULL,
                     date_affectation TEXT NOT NULL,
-                    UNIQUE(departement, promotion, groupe),
+                    UNIQUE(departement, promotion, groupe, id_enseignant),
                     FOREIGN KEY (id_enseignant) REFERENCES enseignants(id)
                 )''')
+
+    # Migration transparente de l'ancien modèle (un seul tuteur par groupe)
+    # vers le nouveau modèle (plusieurs tuteurs par groupe).
+    infos_indexes = c.execute("PRAGMA index_list(affectations_groupes)").fetchall()
+    ancienne_contrainte = False
+    for index_info in infos_indexes:
+        if int(index_info[2]) == 1:
+            nom_index = index_info[1]
+            colonnes_index = [
+                x[2] for x in c.execute(f'PRAGMA index_info("{nom_index}")').fetchall()
+            ]
+            if colonnes_index == ["departement", "promotion", "groupe"]:
+                ancienne_contrainte = True
+                break
+
+    if ancienne_contrainte:
+        c.execute("ALTER TABLE affectations_groupes RENAME TO affectations_groupes_ancienne")
+        c.execute('''CREATE TABLE affectations_groupes (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        departement TEXT NOT NULL,
+                        promotion TEXT NOT NULL,
+                        groupe TEXT NOT NULL,
+                        id_enseignant INTEGER NOT NULL,
+                        date_affectation TEXT NOT NULL,
+                        UNIQUE(departement, promotion, groupe, id_enseignant),
+                        FOREIGN KEY (id_enseignant) REFERENCES enseignants(id)
+                    )''')
+        c.execute('''INSERT OR IGNORE INTO affectations_groupes
+                     (id, departement, promotion, groupe, id_enseignant, date_affectation)
+                     SELECT id, departement, promotion, groupe, id_enseignant, date_affectation
+                     FROM affectations_groupes_ancienne''')
+        c.execute("DROP TABLE affectations_groupes_ancienne")
 
     conn.commit()
     conn.close()
@@ -145,8 +177,8 @@ def get_connection():
     return sqlite3.connect(DB_PATH)
 
 
-def _tuteur_du_groupe(departement, promotion, groupe):
-    """Retourne le tuteur affecté au groupe pédagogique."""
+def _tuteurs_du_groupe(departement, promotion, groupe):
+    """Retourne tous les enseignants tuteurs affectés au groupe pédagogique."""
     conn = get_connection()
     try:
         return conn.execute(
@@ -154,11 +186,18 @@ def _tuteur_du_groupe(departement, promotion, groupe):
                FROM affectations_groupes ag
                JOIN enseignants e ON e.id = ag.id_enseignant
                WHERE ag.departement = ? AND ag.promotion = ? AND ag.groupe = ?
-                 AND e.est_tuteur = 1""",
+                 AND e.est_tuteur = 1
+               ORDER BY e.nom_prenom""",
             (departement, promotion, groupe)
-        ).fetchone()
+        ).fetchall()
     finally:
         conn.close()
+
+
+def _tuteur_du_groupe(departement, promotion, groupe):
+    """Compatibilité avec les anciens appels : retourne le premier tuteur, s'il existe."""
+    tuteurs = _tuteurs_du_groupe(departement, promotion, groupe)
+    return tuteurs[0] if tuteurs else None
 
 
 def _hachage_mot_de_passe(mot_de_passe, sel=None):
@@ -827,7 +866,7 @@ elif menu == "👨‍🎓 Espace Étudiant":
                     st.warning("⚠️ Matricule inconnu. Veuillez d'abord remplir votre profil dans l'onglet précédent.")
 
             if etu_req is not None:
-                tuteur_affecte = _tuteur_du_groupe(
+                tuteurs_affectes = _tuteurs_du_groupe(
                     etu_req['departement'], etu_req['promotion'], etu_req['groupe']
                 )
                 matieres_df = pd.read_sql("""
@@ -844,9 +883,18 @@ elif menu == "👨‍🎓 Espace Étudiant":
                     else:
                         choix_matiere = st.text_input("Intitulé de la matière / sujet :")
                 
-                    if tuteur_affecte:
-                        st.success(f"👨‍🏫 Votre enseignant tuteur attribué : **{tuteur_affecte[1]}**")
-                        choix_ens = str(tuteur_affecte[0])
+                    if tuteurs_affectes:
+                        st.success("👨‍🏫 Plusieurs enseignants tuteurs sont affectés à votre groupe.")
+                        options_tuteurs = {
+                            f"{t[1]} ({t[2]}) — ID {t[0]}": int(t[0])
+                            for t in tuteurs_affectes
+                        }
+                        choix_tuteur_libelle = st.selectbox(
+                            "Choisissez le tuteur auquel adresser votre demande",
+                            options=list(options_tuteurs.keys()),
+                            key=f"choix_tuteur_etudiant_{mat_req}"
+                        )
+                        choix_ens = str(options_tuteurs[choix_tuteur_libelle])
                     else:
                         st.error(
                             "Aucun enseignant tuteur n'est encore affecté à votre groupe "
@@ -860,7 +908,7 @@ elif menu == "👨‍🎓 Espace Étudiant":
                 
                     if st.form_submit_button("Envoyer la requête en privé"):
                         if objet and message and choix_ens:
-                            id_e = int(choix_ens.split(" - ")[0])
+                            id_e = int(choix_ens)
                             date_str = datetime.now().strftime("%Y-%m-%d %H:%M")
                         
                             conn = get_connection()
@@ -1613,8 +1661,8 @@ elif menu == "⚙️ Administration":
             st.subheader("🧩 Répartition des étudiants par groupe et affectation des enseignants tuteurs")
             st.info(
                 "Chaque groupe est identifié par le Département + la Promotion + le Groupe. "
-                "Un seul enseignant tuteur peut être affecté à chaque groupe. "
-                "Les sous-groupes restent rattachés au même tuteur."
+                "Vous pouvez affecter plusieurs enseignants tuteurs au même groupe. "
+                "Les sous-groupes restent rattachés à tous les tuteurs du groupe."
             )
 
             conn = get_connection()
@@ -1626,11 +1674,13 @@ elif menu == "⚙️ Administration":
                 GROUP BY departement, promotion, groupe
                 ORDER BY departement, promotion, groupe
             """, conn)
+
             affectations_existantes = pd.read_sql("""
                 SELECT ag.departement, ag.promotion, ag.groupe,
                        ag.id_enseignant, e.nom_prenom AS enseignant
                 FROM affectations_groupes ag
                 JOIN enseignants e ON e.id = ag.id_enseignant
+                ORDER BY e.nom_prenom
             """, conn)
             conn.close()
 
@@ -1638,97 +1688,103 @@ elif menu == "⚙️ Administration":
                 st.warning("Aucun groupe étudiant n'est disponible. Importez d'abord le fichier Excel des étudiants.")
             else:
                 st.markdown("#### État actuel des groupes")
+                resume_affectations = (
+                    affectations_existantes.groupby(
+                        ["departement", "promotion", "groupe"]
+                    )["enseignant"].apply(lambda x: " ; ".join(sorted(set(x)))).reset_index()
+                    if not affectations_existantes.empty
+                    else pd.DataFrame(columns=["departement", "promotion", "groupe", "enseignant"])
+                )
                 vue_groupes = groupes_df.merge(
-                    affectations_existantes,
+                    resume_affectations,
                     left_on=["Département", "Promotion", "Groupe"],
                     right_on=["departement", "promotion", "groupe"],
                     how="left"
                 )
                 vue_groupes = vue_groupes[["Département", "Promotion", "Groupe", "Effectif", "enseignant"]]
-                vue_groupes = vue_groupes.rename(columns={"enseignant": "Enseignant tuteur"})
+                vue_groupes = vue_groupes.rename(columns={"enseignant": "Enseignant(s) tuteur(s)"})
                 st.dataframe(vue_groupes.fillna("Non affecté"), use_container_width=True, hide_index=True)
 
                 st.markdown("---")
-                st.markdown("#### Affecter ou modifier les enseignants tuteurs")
+                st.markdown("#### Affecter plusieurs enseignants tuteurs à un même groupe")
                 st.caption(
-                    "Sélectionnez un enseignant pour chaque groupe, puis cliquez sur Enregistrer. "
-                    "Choisir « Non affecté » retire l'affectation du groupe."
+                    "Pour chaque groupe, sélectionnez un ou plusieurs tuteurs. "
+                    "Les affectations déjà enregistrées sont présélectionnées. "
+                    "Vous pouvez ajouter ou retirer un tuteur sans modifier les autres groupes."
                 )
 
-                with st.form("form_affectations_groupes"):
-                    selections_affectations = []
-                    for _, groupe_row in groupes_df.iterrows():
-                        dept_g = str(groupe_row["Département"])
-                        promo_g = str(groupe_row["Promotion"])
-                        groupe_g = str(groupe_row["Groupe"])
-                        effectif_g = int(groupe_row["Effectif"])
+                selections_affectations = []
+                for _, groupe_row in groupes_df.iterrows():
+                    dept_g = str(groupe_row["Département"])
+                    promo_g = str(groupe_row["Promotion"])
+                    groupe_g = str(groupe_row["Groupe"])
+                    effectif_g = int(groupe_row["Effectif"])
 
-                        conn_g = get_connection()
-                        enseignants_g = pd.read_sql(
-                            """SELECT id, nom_prenom FROM enseignants
-                               WHERE est_tuteur = 1 AND departement = ?
-                               ORDER BY nom_prenom""",
-                            conn_g, params=(dept_g,)
-                        )
-                        affectation_g = conn_g.execute(
-                            """SELECT id_enseignant FROM affectations_groupes
-                               WHERE departement = ? AND promotion = ? AND groupe = ?""",
-                            (dept_g, promo_g, groupe_g)
-                        ).fetchone()
-                        conn_g.close()
+                    conn_g = get_connection()
+                    enseignants_g = pd.read_sql(
+                        """SELECT id, nom_prenom FROM enseignants
+                           WHERE est_tuteur = 1 AND departement = ?
+                           ORDER BY nom_prenom""",
+                        conn_g, params=(dept_g,)
+                    )
+                    affectations_g = conn_g.execute(
+                        """SELECT id_enseignant FROM affectations_groupes
+                           WHERE departement = ? AND promotion = ? AND groupe = ?""",
+                        (dept_g, promo_g, groupe_g)
+                    ).fetchall()
+                    conn_g.close()
 
-                        libelle_groupe = f"{dept_g} | {promo_g} | {groupe_g} — {effectif_g} étudiant(s)"
-                        if enseignants_g.empty:
-                            st.warning(f"{libelle_groupe} : aucun tuteur actif dans ce département.")
-                            selections_affectations.append((dept_g, promo_g, groupe_g, None))
-                            continue
+                    libelle_groupe = f"{dept_g} | {promo_g} | {groupe_g} — {effectif_g} étudiant(s)"
+                    if enseignants_g.empty:
+                        st.warning(f"{libelle_groupe} : aucun tuteur actif dans ce département.")
+                        selections_affectations.append((dept_g, promo_g, groupe_g, []))
+                        continue
 
-                        options_ids = [None] + [int(v) for v in enseignants_g["id"].tolist()]
-                        noms_par_id = {
-                            int(row["id"]): str(row["nom_prenom"])
-                            for _, row in enseignants_g.iterrows()
-                        }
-                        noms_options = ["— Non affecté —"] + [
-                            f"{noms_par_id[i]} (ID {i})" for i in options_ids[1:]
-                        ]
-                        valeur_actuelle = int(affectation_g[0]) if affectation_g else None
-                        index_actuel = options_ids.index(valeur_actuelle) if valeur_actuelle in options_ids else 0
-                        choix_nom = st.selectbox(
-                            libelle_groupe,
-                            options=noms_options,
-                            index=index_actuel,
-                            key=f"affectation_{dept_g}_{promo_g}_{groupe_g}"
-                        )
-                        id_choisi = None
-                        if choix_nom != "— Non affecté —":
-                            id_choisi = int(choix_nom.rsplit("ID ", 1)[1].rstrip(")"))
-                        selections_affectations.append((dept_g, promo_g, groupe_g, id_choisi))
+                    noms_par_id = {
+                        int(row["id"]): str(row["nom_prenom"])
+                        for _, row in enseignants_g.iterrows()
+                    }
+                    options_ids = list(noms_par_id.keys())
+                    ids_actuels = [int(x[0]) for x in affectations_g if int(x[0]) in options_ids]
+                    libelles_par_id = {
+                        ident: f"{noms_par_id[ident]} (ID {ident})"
+                        for ident in options_ids
+                    }
+                    libelles_options = [libelles_par_id[i] for i in options_ids]
+                    libelles_defaut = [libelles_par_id[i] for i in ids_actuels]
 
-                    valider_affectations = st.form_submit_button("💾 Enregistrer toutes les affectations")
+                    choix_noms = st.multiselect(
+                        libelle_groupe,
+                        options=libelles_options,
+                        default=libelles_defaut,
+                        key=f"affectations_multiples_{dept_g}_{promo_g}_{groupe_g}"
+                    )
+                    ids_choisis = [
+                        int(libelle.rsplit("ID ", 1)[1].rstrip(")"))
+                        for libelle in choix_noms
+                    ]
+                    selections_affectations.append((dept_g, promo_g, groupe_g, ids_choisis))
 
-                if valider_affectations:
+                if st.button("💾 Enregistrer toutes les affectations des groupes", key="btn_enregistrer_affectations_multiples"):
                     conn = get_connection()
                     c = conn.cursor()
                     date_aff = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    for dept_g, promo_g, groupe_g, id_choisi in selections_affectations:
-                        if id_choisi is None:
+                    for dept_g, promo_g, groupe_g, ids_choisis in selections_affectations:
+                        # On ne touche qu'aux affectations du groupe concerné.
+                        c.execute(
+                            "DELETE FROM affectations_groupes WHERE departement = ? AND promotion = ? AND groupe = ?",
+                            (dept_g, promo_g, groupe_g)
+                        )
+                        for id_choisi in sorted(set(ids_choisis)):
                             c.execute(
-                                "DELETE FROM affectations_groupes WHERE departement = ? AND promotion = ? AND groupe = ?",
-                                (dept_g, promo_g, groupe_g)
-                            )
-                        else:
-                            c.execute(
-                                """INSERT INTO affectations_groupes
+                                """INSERT OR IGNORE INTO affectations_groupes
                                    (departement, promotion, groupe, id_enseignant, date_affectation)
-                                   VALUES (?, ?, ?, ?, ?)
-                                   ON CONFLICT(departement, promotion, groupe) DO UPDATE SET
-                                   id_enseignant = excluded.id_enseignant,
-                                   date_affectation = excluded.date_affectation""",
+                                   VALUES (?, ?, ?, ?, ?)""",
                                 (dept_g, promo_g, groupe_g, id_choisi, date_aff)
                             )
                     conn.commit()
                     conn.close()
-                    st.success("Toutes les affectations ont été enregistrées.")
+                    st.success("Toutes les affectations multiples ont été enregistrées.")
                     st.rerun()
 
                 st.markdown("---")
@@ -1738,13 +1794,15 @@ elif menu == "⚙️ Administration":
                     SELECT t.departement AS Département, t.promotion AS Promotion,
                            t.groupe AS Groupe, t.sous_groupe AS [Sous-groupe],
                            t.matricule AS Matricule, t.nom_prenom AS [Nom et prénom],
-                           e.nom_prenom AS [Enseignant tuteur]
+                           COALESCE(GROUP_CONCAT(DISTINCT e.nom_prenom), 'Non affecté') AS [Enseignant(s) tuteur(s)]
                     FROM tutores t
                     LEFT JOIN affectations_groupes ag
                       ON ag.departement = t.departement
                      AND ag.promotion = t.promotion
                      AND ag.groupe = t.groupe
                     LEFT JOIN enseignants e ON e.id = ag.id_enseignant
+                    GROUP BY t.matricule, t.nom_prenom, t.departement, t.promotion,
+                             t.groupe, t.sous_groupe
                     ORDER BY t.departement, t.promotion, t.groupe, t.sous_groupe, t.nom_prenom
                 """, conn)
                 conn.close()
