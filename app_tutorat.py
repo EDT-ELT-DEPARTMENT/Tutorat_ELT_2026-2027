@@ -385,8 +385,8 @@ def _compter(table, condition=""):
         conn.close()
 
 
-def importer_etudiants(df_import):
-    """Importe / met à jour les étudiants. Retourne (ajoutés, mis à jour, ignorés)."""
+def importer_etudiants(df_import, remplacer=False):
+    """Importe les étudiants. Si remplacer=True, repart d’une base étudiante vide."""
     df_i = _nettoyer_colonnes(df_import)
     c_mat = _colonne(df_i, "Matricule étudiant", "Matricule", "Mat. Etudiant", "Mat Etudiant")
     c_nom = _colonne(df_i, "Nom")
@@ -403,6 +403,18 @@ def importer_etudiants(df_import):
     conn = get_connection()
     c = conn.cursor()
     ajoutes, mis_a_jour, ignores = 0, 0, 0
+
+    # Remplacement intégral des données étudiantes uniquement.
+    # Les enseignants, leurs mots de passe, les matières et l'EDT sont conservés.
+    # Les demandes, réponses, authentifications étudiantes et affectations de groupes
+    # sont effacées car elles sont liées à l'ancienne liste d'étudiants.
+    if remplacer:
+        c.execute("DELETE FROM requetes")
+        c.execute("DELETE FROM demandes_reinitialisation_etudiants")
+        c.execute("DELETE FROM authentification_etudiants")
+        c.execute("DELETE FROM affectations_groupes")
+        c.execute("DELETE FROM tutores")
+
     for _, row in df_i.iterrows():
         mat = _matricule(row.get(c_mat))
         nom = _txt(row.get(c_nom))
@@ -1195,14 +1207,43 @@ elif menu == "⚙️ Administration":
         with tab1:
             st.subheader("Importer la liste des étudiants")
             uploaded_file = st.file_uploader("Fichier Excel étudiants", type=["csv", "xlsx"], key="up_etu")
+            st.warning(
+                "Pour repartir exactement de la liste officielle, le remplacement intégral efface "
+                "les anciennes fiches étudiants, leurs mots de passe, leurs demandes/réponses et "
+                "les affectations de groupes. Les comptes enseignants, leurs mots de passe, "
+                "les matières et l'emploi du temps sont conservés."
+            )
             if uploaded_file is not None:
                 try:
                     df_import = _lire_table(uploaded_file, uploaded_file.name)
                     st.write("Aperçu :", df_import.head())
-                    if st.button("Lancer l'importation étudiants"):
-                        importes, mis_a_jour, ignores = importer_etudiants(df_import)
-                        st.success(f"✅ Import terminé : {importes} ajoutés, {mis_a_jour} mis à jour"
-                                   + (f", {ignores} ligne(s) ignorée(s) (matricule ou nom manquant)." if ignores else "."))
+                    st.caption(f"Nombre de lignes dans le fichier : {len(df_import)}")
+                    confirmer_remplacement = st.checkbox(
+                        "Je confirme la suppression des anciennes données étudiantes et de leurs demandes.",
+                        key="confirmer_remplacement_etudiants"
+                    )
+                    if st.button(
+                        "🧹 Effacer les anciennes données étudiantes et importer cette liste",
+                        disabled=not confirmer_remplacement
+                    ):
+                        importes, mis_a_jour, ignores = importer_etudiants(
+                            df_import, remplacer=True
+                        )
+                        total_apres = _compter("tutores")
+                        st.success(
+                            f"Remplacement terminé : {total_apres} étudiant(s) dans la base "
+                            f"({importes} ajouté(s), {mis_a_jour} mis à jour, {ignores} ignoré(s))."
+                        )
+                        if total_apres != 126:
+                            st.warning(
+                                f"Le fichier a produit {total_apres} étudiants au lieu des 126 attendus. "
+                                "Vérifie les lignes sans matricule ou sans nom dans le fichier source."
+                            )
+                        st.info(
+                            "Les anciennes affectations de groupes ont été effacées. "
+                            "Réaffecte les enseignants dans l'onglet « 🧩 Répartition des groupes »."
+                        )
+                        st.rerun()
                 except Exception as e:
                     st.error(f"Erreur : {e}")
 
