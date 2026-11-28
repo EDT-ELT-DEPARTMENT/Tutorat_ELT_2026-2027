@@ -439,9 +439,6 @@ if menu == "🏠 Tableau de Bord":
         st.caption(f"**Détail :** {str_details_tuteurs}")
     col3.metric("Requêtes / Demandes", nb_req)
 
-    for _msg in st.session_state.get("rapport_amorcage", []):
-        (st.error if _msg.startswith("❌") else st.success)(_msg)
-
     if nb_etudiants == 0 and nb_tuteurs_global == 0:
         st.warning("⚠️ **La base de données est vide.** L'application en ligne utilise sa propre base SQLite, "
                    "créée vide au démarrage : les données de votre ordinateur (localhost) n'y sont pas.")
@@ -1000,6 +997,8 @@ elif menu == "⚙️ Administration":
             col_b3.metric("Tuteurs actifs", _compter("enseignants", "WHERE est_tuteur = 1"))
             col_b4.metric("Requêtes", _compter("requetes"))
             st.caption(f"Base : `{DB_PATH}` — lignes d'EDT : {_compter('emploi_du_temps')}")
+            for _msg_amorcage in st.session_state.get("rapport_amorcage", []):
+                st.caption(_msg_amorcage)
 
             st.markdown("#### 1️⃣ Télécharger une sauvegarde")
             if os.path.exists(DB_PATH):
