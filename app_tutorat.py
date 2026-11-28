@@ -1179,7 +1179,9 @@ elif menu == "⚙️ Administration":
     else:
         st.success("✅ Accès administrateur autorisé.")
         
-        tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
+        # La répartition des groupes est placée en PREMIER pour être immédiatement visible.
+        tab_groupes, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
+            "🧩 Répartition des groupes",
             "📥 Import Étudiants",
             "📅 Importer EDT & Enseignants",
             "👥 Activer les Tuteurs",
@@ -1187,8 +1189,7 @@ elif menu == "⚙️ Administration":
             "📋 Supervision Globale",
             "💾 Sauvegarde & Restauration",
             "🔐 Réinitialisation enseignants",
-            "🎓 Réinitialisation étudiants",
-            "🧩 Répartition des groupes"
+            "🎓 Réinitialisation étudiants"
         ])
         
         with tab1:
@@ -1567,7 +1568,7 @@ elif menu == "⚙️ Administration":
 
 
 
-        with tab9:
+        with tab_groupes:
             st.subheader("🧩 Répartition des étudiants par groupe et affectation des enseignants tuteurs")
             st.info(
                 "Chaque groupe est identifié par le Département + la Promotion + le Groupe. "
