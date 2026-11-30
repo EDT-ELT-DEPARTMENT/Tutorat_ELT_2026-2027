@@ -795,179 +795,179 @@ elif menu == "👨‍🎓 Espace Étudiant":
             st.session_state["matricule_etudiant_connecte"] = ""
             st.rerun()
 
-        tab1, tab2 = st.tabs(["📝 Mon Profil (Auto-complétion)", "💬 Demande de Soutien & Téléchargement"])
-    
-        with tab1:
-            st.subheader("Identification par Matricule")
-            st.info("Votre profil est automatiquement rattaché au matricule utilisé pour votre connexion sécurisée.")
-            matricule_input = matricule_session
+    tab1, tab2 = st.tabs(["📝 Mon Profil (Auto-complétion)", "💬 Demande de Soutien & Téléchargement"])
 
-            conn = get_connection()
-            df_etu = pd.read_sql("SELECT * FROM tutores WHERE matricule = ?", conn, params=(matricule_input,))
-            conn.close()
-            etudiant_trouve = df_etu.iloc[0] if not df_etu.empty else None
-            if etudiant_trouve is not None:
-                st.success(f"✅ Étudiant reconnu : **{etudiant_trouve['nom_prenom']}** | Promo: **{etudiant_trouve['promotion']}** | Groupe: **{etudiant_trouve['groupe']}** | S-Grp: **{etudiant_trouve['sous_groupe']}**")
-            else:
-                st.error("Votre fiche étudiant n'est plus présente dans la liste officielle. Contactez l'administration.")
+    with tab1:
+        st.subheader("Identification par Matricule")
+        st.info("Votre profil est automatiquement rattaché au matricule utilisé pour votre connexion sécurisée.")
+        matricule_input = matricule_session
 
-            def_nom = etudiant_trouve['nom_prenom'] if etudiant_trouve is not None else ""
-            def_email = etudiant_trouve['email'] if etudiant_trouve is not None else ""
-            def_tel = etudiant_trouve['telephone'] if etudiant_trouve is not None else ""
-            def_promo = etudiant_trouve['promotion'] if etudiant_trouve is not None else ""
-            def_grp = etudiant_trouve['groupe'] if etudiant_trouve is not None else ""
-            def_sgrp = etudiant_trouve['sous_groupe'] if etudiant_trouve is not None else ""
-            def_dept = etudiant_trouve['departement'] if (etudiant_trouve is not None and etudiant_trouve['departement'] in DEPARTEMENTS) else "ELT"
-            idx_dept = DEPARTEMENTS.index(def_dept)
+        conn = get_connection()
+        df_etu = pd.read_sql("SELECT * FROM tutores WHERE matricule = ?", conn, params=(matricule_input,))
+        conn.close()
+        etudiant_trouve = df_etu.iloc[0] if not df_etu.empty else None
+        if etudiant_trouve is not None:
+            st.success(f"✅ Étudiant reconnu : **{etudiant_trouve['nom_prenom']}** | Promo: **{etudiant_trouve['promotion']}** | Groupe: **{etudiant_trouve['groupe']}** | S-Grp: **{etudiant_trouve['sous_groupe']}**")
+        else:
+            st.error("Votre fiche étudiant n'est plus présente dans la liste officielle. Contactez l'administration.")
 
-            with st.form("form_profil_etu"):
-                st.text_input("Nom et Prénom", value=def_nom, disabled=True)
-                col_d, col_p = st.columns(2)
-                with col_d:
-                    st.text_input("Département", value=def_dept, disabled=True)
-                with col_p:
-                    st.text_input("Promotion", value=def_promo, disabled=True)
+        def_nom = etudiant_trouve['nom_prenom'] if etudiant_trouve is not None else ""
+        def_email = etudiant_trouve['email'] if etudiant_trouve is not None else ""
+        def_tel = etudiant_trouve['telephone'] if etudiant_trouve is not None else ""
+        def_promo = etudiant_trouve['promotion'] if etudiant_trouve is not None else ""
+        def_grp = etudiant_trouve['groupe'] if etudiant_trouve is not None else ""
+        def_sgrp = etudiant_trouve['sous_groupe'] if etudiant_trouve is not None else ""
+        def_dept = etudiant_trouve['departement'] if (etudiant_trouve is not None and etudiant_trouve['departement'] in DEPARTEMENTS) else "ELT"
+        idx_dept = DEPARTEMENTS.index(def_dept)
 
-                col_g, col_sg = st.columns(2)
-                with col_g:
-                    st.text_input("Groupe", value=def_grp, disabled=True)
-                with col_sg:
-                    st.text_input("Sous-groupe", value=def_sgrp, disabled=True)
+        with st.form("form_profil_etu"):
+            st.text_input("Nom et Prénom", value=def_nom, disabled=True)
+            col_d, col_p = st.columns(2)
+            with col_d:
+                st.text_input("Département", value=def_dept, disabled=True)
+            with col_p:
+                st.text_input("Promotion", value=def_promo, disabled=True)
 
-                col_e, col_t = st.columns(2)
-                with col_e:
-                    email = st.text_input("Email personnel", value=def_email)
-                with col_t:
-                    tel = st.text_input("N° de Téléphone", value=def_tel)
+            col_g, col_sg = st.columns(2)
+            with col_g:
+                st.text_input("Groupe", value=def_grp, disabled=True)
+            with col_sg:
+                st.text_input("Sous-groupe", value=def_sgrp, disabled=True)
 
-                if st.form_submit_button("Mettre à jour mes coordonnées"):
-                    conn = get_connection()
-                    conn.execute(
-                        "UPDATE tutores SET email = ?, telephone = ? WHERE matricule = ?",
-                        (email, tel, matricule_input)
-                    )
-                    conn.commit()
-                    conn.close()
-                    st.success("Coordonnées mises à jour. Le groupe et la promotion restent ceux du fichier officiel.")
+            col_e, col_t = st.columns(2)
+            with col_e:
+                email = st.text_input("Email personnel", value=def_email)
+            with col_t:
+                tel = st.text_input("N° de Téléphone", value=def_tel)
 
-        with tab2:
-            st.subheader("💬 Envoyer une requête et récupérer les réponses / documents")
-            mat_req = matricule_session
-            st.caption(f"Matricule connecté : **{mat_req}**")
-        
-            conn = get_connection()
-            etu_req = None
-            if mat_req:
-                df_r = pd.read_sql("SELECT * FROM tutores WHERE matricule = ?", conn, params=(mat_req,))
-                if not df_r.empty:
-                    etu_req = df_r.iloc[0]
-                    st.info(f"👤 Étudiant : **{etu_req['nom_prenom']}** | Dept: **{etu_req['departement']}** | Promo: **{etu_req['promotion']}** | G: **{etu_req['groupe']}** | SG: **{etu_req['sous_groupe']}**")
-                else:
-                    st.warning("⚠️ Matricule inconnu. Veuillez d'abord remplir votre profil dans l'onglet précédent.")
-
-            if etu_req is not None:
-                tuteurs_affectes = _tuteurs_du_groupe(
-                    etu_req['departement'], etu_req['promotion'], etu_req['groupe']
-                )
-                matieres_df = pd.read_sql("""
-                    SELECT DISTINCT code, enseignement, enseignant 
-                    FROM emploi_du_temps 
-                    WHERE departement = ? AND promotion LIKE ?
-                """, conn, params=(etu_req['departement'], f"%{etu_req['promotion']}%"))
-                conn.close()
-
-                with st.form("form_nouvelle_requete"):
-                    if not matieres_df.empty:
-                        options_mat = matieres_df['code'] + " - " + matieres_df['enseignement'] + " (Enseignant : " + matieres_df['enseignant'] + ")"
-                        choix_matiere = st.selectbox("Matière concernée", options_mat)
-                    else:
-                        choix_matiere = st.text_input("Intitulé de la matière / sujet :")
-                
-                    if tuteurs_affectes:
-                        st.success("👨‍🏫 Plusieurs enseignants tuteurs sont affectés à votre groupe.")
-                        options_tuteurs = {
-                            f"{t[1]} ({t[2]}) — ID {t[0]}": int(t[0])
-                            for t in tuteurs_affectes
-                        }
-                        choix_tuteur_libelle = st.selectbox(
-                            "Choisissez le tuteur auquel adresser votre demande",
-                            options=list(options_tuteurs.keys()),
-                            key=f"choix_tuteur_etudiant_{mat_req}"
-                        )
-                        choix_ens = str(options_tuteurs[choix_tuteur_libelle])
-                    else:
-                        st.error(
-                            "Aucun enseignant tuteur n'est encore affecté à votre groupe "
-                            f"({etu_req['departement']} – {etu_req['promotion']} – {etu_req['groupe']}). "
-                            "Veuillez contacter l'administration."
-                        )
-                        choix_ens = None
-
-                    objet = st.text_input("Objet de la demande (ex: Demande de document, correction TD...)")
-                    message = st.text_area("Votre message / description détaillée")
-                
-                    if st.form_submit_button("Envoyer la requête en privé"):
-                        if objet and message and choix_ens:
-                            id_e = int(choix_ens)
-                            date_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-                        
-                            conn = get_connection()
-                            c = conn.cursor()
-                            # Statut initial explicite : En attente de traitement
-                            c.execute("""INSERT INTO requetes (matricule_tutore, id_enseignant, objet, message_etudiant, reponse_enseignant, document_joint, statut, date_demande)
-                                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                                  (mat_req, id_e, f"[{choix_matiere.split(' - ')[0]}] {objet}", message, "Aucune réponse pour le moment.", "", "En attente de traitement", date_str))
-                            conn.commit()
-                            conn.close()
-                            st.success("✅ Requête envoyée avec succès ! Elle est actuellement en attente de traitement par votre tuteur.")
-                        else:
-                            st.warning("Veuillez remplir tous les champs obligatoires.")
-
-                st.markdown("---")
-                st.subheader("📋 Suivi de mes requêtes, réponses et téléchargements")
+            if st.form_submit_button("Mettre à jour mes coordonnées"):
                 conn = get_connection()
-                mes_req = pd.read_sql("""
-                    SELECT r.id, e.nom_prenom AS Enseignant_Tuteur, r.objet AS Objet, r.message_etudiant AS Ma_Demande, 
-                           r.reponse_enseignant AS Reponse_Prof, r.document_joint AS Doc_Joint, r.statut AS Statut, r.date_demande AS Date
-                    FROM requetes r
-                    JOIN enseignants e ON r.id_enseignant = e.id
-                    WHERE r.matricule_tutore = ?
-                    ORDER BY r.id DESC
-                """, conn, params=(mat_req,))
+                conn.execute(
+                    "UPDATE tutores SET email = ?, telephone = ? WHERE matricule = ?",
+                    (email, tel, matricule_input)
+                )
+                conn.commit()
                 conn.close()
+                st.success("Coordonnées mises à jour. Le groupe et la promotion restent ceux du fichier officiel.")
 
-                if mes_req.empty:
-                    st.info("Vous n'avez envoyé aucune requête pour le moment.")
-                else:
-                    for _, row in mes_req.iterrows():
-                        icone_statut = "✅" if row['Statut'] == "Traitée" else "⏳"
-                        with st.expander(f"{icone_statut} Requête #{row['id']} - {row['Objet']} [{row['Statut']}]"):
-                            st.write(f"📅 **Date :** {row['Date']} | 👨‍🏫 **Tuteur :** {row['Enseignant_Tuteur']}")
-                            st.write(f"💬 **Ma demande :** {row['Ma_Demande']}")
-                            st.markdown("---")
-                            st.write(f"✍️ **Réponse de l'enseignant :** {row['Reponse_Prof']}")
-                        
-                            contenu_export = f"REQUETE TUTORAT #{row['id']}\nDate: {row['Date']}\nEnseignant: {row['Enseignant_Tuteur']}\nStatut: {row['Statut']}\nObjet: {row['Objet']}\n\nDEMANDE:\n{row['Ma_Demande']}\n\nREPONSE:\n{row['Reponse_Prof']}"
-                            st.download_button(
-                                label=f"📥 Télécharger le résumé de la réponse (Requête #{row['id']})",
-                                data=contenu_export,
-                                file_name=f"reponse_requete_{row['id']}.txt",
-                                mime="text/plain",
-                                key=f"dl_req_{row['id']}"
-                            )
-                        
-                            if row['Doc_Joint'] and os.path.exists(row['Doc_Joint']):
-                                nom_fichier = os.path.basename(row['Doc_Joint'])
-                                with open(row['Doc_Joint'], "rb") as f:
-                                    bytes_file = f.read()
-                                st.download_button(
-                                    label=f"📎 Télécharger le document joint par le prof : {nom_fichier}",
-                                    data=bytes_file,
-                                    file_name=nom_fichier,
-                                    key=f"dl_doc_{row['id']}"
-                                )
+    with tab2:
+        st.subheader("💬 Envoyer une requête et récupérer les réponses / documents")
+        mat_req = matricule_session
+        st.caption(f"Matricule connecté : **{mat_req}**")
+    
+        conn = get_connection()
+        etu_req = None
+        if mat_req:
+            df_r = pd.read_sql("SELECT * FROM tutores WHERE matricule = ?", conn, params=(mat_req,))
+            if not df_r.empty:
+                etu_req = df_r.iloc[0]
+                st.info(f"👤 Étudiant : **{etu_req['nom_prenom']}** | Dept: **{etu_req['departement']}** | Promo: **{etu_req['promotion']}** | G: **{etu_req['groupe']}** | SG: **{etu_req['sous_groupe']}**")
             else:
-                conn.close()
+                st.warning("⚠️ Matricule inconnu. Veuillez d'abord remplir votre profil dans l'onglet précédent.")
+
+        if etu_req is not None:
+            tuteurs_affectes = _tuteurs_du_groupe(
+                etu_req['departement'], etu_req['promotion'], etu_req['groupe']
+            )
+            matieres_df = pd.read_sql("""
+                SELECT DISTINCT code, enseignement, enseignant 
+                FROM emploi_du_temps 
+                WHERE departement = ? AND promotion LIKE ?
+            """, conn, params=(etu_req['departement'], f"%{etu_req['promotion']}%"))
+            conn.close()
+
+            with st.form("form_nouvelle_requete"):
+                if not matieres_df.empty:
+                    options_mat = matieres_df['code'] + " - " + matieres_df['enseignement'] + " (Enseignant : " + matieres_df['enseignant'] + ")"
+                    choix_matiere = st.selectbox("Matière concernée", options_mat)
+                else:
+                    choix_matiere = st.text_input("Intitulé de la matière / sujet :")
+            
+                if tuteurs_affectes:
+                    st.success("👨‍🏫 Plusieurs enseignants tuteurs sont affectés à votre groupe.")
+                    options_tuteurs = {
+                        f"{t[1]} ({t[2]}) — ID {t[0]}": int(t[0])
+                        for t in tuteurs_affectes
+                    }
+                    choix_tuteur_libelle = st.selectbox(
+                        "Choisissez le tuteur auquel adresser votre demande",
+                        options=list(options_tuteurs.keys()),
+                        key=f"choix_tuteur_etudiant_{mat_req}"
+                    )
+                    choix_ens = str(options_tuteurs[choix_tuteur_libelle])
+                else:
+                    st.error(
+                        "Aucun enseignant tuteur n'est encore affecté à votre groupe "
+                        f"({etu_req['departement']} – {etu_req['promotion']} – {etu_req['groupe']}). "
+                        "Veuillez contacter l'administration."
+                    )
+                    choix_ens = None
+
+                objet = st.text_input("Objet de la demande (ex: Demande de document, correction TD...)")
+                message = st.text_area("Votre message / description détaillée")
+            
+                if st.form_submit_button("Envoyer la requête en privé"):
+                    if objet and message and choix_ens:
+                        id_e = int(choix_ens)
+                        date_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    
+                        conn = get_connection()
+                        c = conn.cursor()
+                        # Statut initial explicite : En attente de traitement
+                        c.execute("""INSERT INTO requetes (matricule_tutore, id_enseignant, objet, message_etudiant, reponse_enseignant, document_joint, statut, date_demande)
+                                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                              (mat_req, id_e, f"[{choix_matiere.split(' - ')[0]}] {objet}", message, "Aucune réponse pour le moment.", "", "En attente de traitement", date_str))
+                        conn.commit()
+                        conn.close()
+                        st.success("✅ Requête envoyée avec succès ! Elle est actuellement en attente de traitement par votre tuteur.")
+                    else:
+                        st.warning("Veuillez remplir tous les champs obligatoires.")
+
+            st.markdown("---")
+            st.subheader("📋 Suivi de mes requêtes, réponses et téléchargements")
+            conn = get_connection()
+            mes_req = pd.read_sql("""
+                SELECT r.id, e.nom_prenom AS Enseignant_Tuteur, r.objet AS Objet, r.message_etudiant AS Ma_Demande, 
+                       r.reponse_enseignant AS Reponse_Prof, r.document_joint AS Doc_Joint, r.statut AS Statut, r.date_demande AS Date
+                FROM requetes r
+                JOIN enseignants e ON r.id_enseignant = e.id
+                WHERE r.matricule_tutore = ?
+                ORDER BY r.id DESC
+            """, conn, params=(mat_req,))
+            conn.close()
+
+            if mes_req.empty:
+                st.info("Vous n'avez envoyé aucune requête pour le moment.")
+            else:
+                for _, row in mes_req.iterrows():
+                    icone_statut = "✅" if row['Statut'] == "Traitée" else "⏳"
+                    with st.expander(f"{icone_statut} Requête #{row['id']} - {row['Objet']} [{row['Statut']}]"):
+                        st.write(f"📅 **Date :** {row['Date']} | 👨‍🏫 **Tuteur :** {row['Enseignant_Tuteur']}")
+                        st.write(f"💬 **Ma demande :** {row['Ma_Demande']}")
+                        st.markdown("---")
+                        st.write(f"✍️ **Réponse de l'enseignant :** {row['Reponse_Prof']}")
+                    
+                        contenu_export = f"REQUETE TUTORAT #{row['id']}\nDate: {row['Date']}\nEnseignant: {row['Enseignant_Tuteur']}\nStatut: {row['Statut']}\nObjet: {row['Objet']}\n\nDEMANDE:\n{row['Ma_Demande']}\n\nREPONSE:\n{row['Reponse_Prof']}"
+                        st.download_button(
+                            label=f"📥 Télécharger le résumé de la réponse (Requête #{row['id']})",
+                            data=contenu_export,
+                            file_name=f"reponse_requete_{row['id']}.txt",
+                            mime="text/plain",
+                            key=f"dl_req_{row['id']}"
+                        )
+                    
+                        if row['Doc_Joint'] and os.path.exists(row['Doc_Joint']):
+                            nom_fichier = os.path.basename(row['Doc_Joint'])
+                            with open(row['Doc_Joint'], "rb") as f:
+                                bytes_file = f.read()
+                            st.download_button(
+                                label=f"📎 Télécharger le document joint par le prof : {nom_fichier}",
+                                data=bytes_file,
+                                file_name=nom_fichier,
+                                key=f"dl_doc_{row['id']}"
+                            )
+        else:
+            conn.close()
 
 # ==========================================
 # 3. ESPACE ENSEIGNANT
